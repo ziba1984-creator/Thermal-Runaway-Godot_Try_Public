@@ -1,0 +1,4 @@
+# 改行コードは LF に統一（GitHub Actions 側のスクリプトで読むファイルを含む）
+* text=auto eol=lf
+*.png binary
+*.jpg binary

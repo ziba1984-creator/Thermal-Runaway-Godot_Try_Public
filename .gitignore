@@ -1,0 +1,12 @@
+# Godot 4 のキャッシュ・インポート結果
+.godot/
+
+# エクスポート設定（署名情報などを含むことがある）とビルド成果物
+export_presets.cfg
+/build/
+/export/
+
+# OS / エディタ
+.DS_Store
+Thumbs.db
+*.tmp
