@@ -70,6 +70,48 @@
 | `graph.gd`, `pack_graph.gd`, `pack_map.gd` | グラフ・上面図 |
 | `orbit_camera.gd` | 視点操作 |
 | `shaders/` | 断面温度マップ、缶の赤熱・焼け色 |
+| `tools/` | 物理モデルだけを走らせる検証用スクリプト（下記） |
+
+## 検証用スクリプト
+
+画面なしで物理モデルだけを走らせ、時系列や条件比較をコンソールに出力します。
+
+```sh
+# 単セル：温度・内圧・噴出の時系列とイベント
+godot --headless --path . -s res://tools/report.gd
+# パック：断熱・冷却の条件別に、どのセルが何秒で熱暴走したか
+godot --headless --path . -s res://tools/pack_report.gd
+# パック：セル間熱結合・噴流の当たり・セパレータ崩壊温度の掃引
+godot --headless --path . -s res://tools/pack_scan.gd
+```
+
+## 参考文献・謝辞
+
+このプロジェクトは、以下の研究・公開資料を参考にしています。先行研究に感謝します。
+
+### 熱暴走モデル
+
+- T. D. Hatchard, D. D. MacNeil, A. Basu, J. R. Dahn, "Thermal Model of Cylindrical and Prismatic Lithium-Ion Cells," *Journal of The Electrochemical Society*, **148**(7), A755–A761 (2001). [doi:10.1149/1.1377592](https://doi.org/10.1149/1.1377592)
+  - 電極材料と電解液の分解反応速度式とセルの熱物性を組み合わせ、オーブン試験での熱暴走を予測するモデルの枠組み。
+- G.-H. Kim, A. Pesaran, R. Spotnitz, "A three-dimensional thermal abuse model for lithium-ion cells," *Journal of Power Sources*, **170**(2), 476–489 (2007). [doi:10.1016/j.jpowsour.2007.04.018](https://doi.org/10.1016/j.jpowsour.2007.04.018)
+  - 4 段階の分解反応（SEI 分解、負極-電解液、正極分解、電解液分解）のアレニウス式とパラメータ（頻度因子・活性化エネルギー・反応熱・初期値）。本プロジェクトの `sim.gd` はこの式を基にしています。
+- X. Feng, M. Ouyang, X. Liu, L. Lu, Y. Xia, X. He, "Thermal runaway mechanism of lithium ion battery for electric vehicles: A review," *Energy Storage Materials*, **10**, 246–267 (2018). [doi:10.1016/j.ensm.2017.05.013](https://doi.org/10.1016/j.ensm.2017.05.013)
+  - 熱暴走が材料の分解反応の連鎖として進むこと、内部短絡が多くの異常条件に共通すること、自己発熱開始〜熱暴走の段階の整理。
+
+### 数値・表示
+
+- 弁からの噴出は、圧縮性流体の等エントロピーノズル流れ（臨界圧力比でのチョーク判定を含む）の一般的な式によります。
+- 断面温度のカラーマップは matplotlib の *inferno*（Nathaniel J. Smith, Stéfan van der Walt, Eric Firing によるデザイン、CC0）を、Shadertoy [WlfXRN](https://www.shadertoy.com/view/WlfXRN) の多項式近似（CC0）で計算しています。
+
+### 本プロジェクト独自の仮定・調整
+
+以下は文献値ではなく、デモとして現象の流れが見えるよう作者が設定・調整した値です。
+
+- 4680 セルの寸法・容量（46 × 80 mm、26 Ah）、巻回体の等価熱物性、内部空隙体積、防爆弁の開放圧・開口面積
+- 正極分解の反応熱（NMC 向けの調整）、内部短絡で熱になる電気エネルギーの割合、各反応のガス発生量、電解液の蒸気圧
+- パックのセル間熱結合（アルミホルダー）、セパレータ崩壊温度、噴出物の量、噴流が隣接セルに当たる割合、パックの圧力解放弁の設定
+
+特にパックの類焼は、セル間熱結合とセパレータ崩壊温度で結果が大きく変わります（`tools/pack_scan.gd` で確認できます）。
 
 ## ライセンス
 

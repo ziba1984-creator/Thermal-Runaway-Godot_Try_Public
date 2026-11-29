@@ -6,6 +6,8 @@ extends RefCounted
 ##  - ガス発生・電解液蒸気圧 → 内圧
 ##  - 負極側の防爆弁：破裂圧で開放、圧縮性オリフィス流れ（チョーク判定あり）で噴出
 ## パラメータは文献値ベースの近似。定量予測ではなく現象の流れを示すためのもの。
+## 参考: Hatchard et al., J. Electrochem. Soc. 148 (2001) A755 / Kim et al., J. Power Sources 170 (2007) 476
+##       （出典の詳細と独自の調整点は README.md の「参考文献・謝辞」を参照）
 
 const R_GAS := 8.314
 const T_AMB := 298.15
