@@ -3,10 +3,13 @@ extends Node3D
 ##  - gas   : 酸素の乏しいパック内で赤熱するベントガス（加算合成）
 ##  - ejecta: 噴出物（電極材の粒）。床で跳ねてベント流路に広がる
 ##  - light : 赤熱したセル／噴出の照り返し
+##  - side  : 缶の側面破裂口からの噴出（破裂したセルだけ add_rupture で生成）
 
 var _gas: Array[GPUParticles3D] = []
 var _ejecta: Array[GPUParticles3D] = []
 var _lights: Array[OmniLight3D] = []
+var _side_gas := {}      # セル番号 → GPUParticles3D
+var _side_ejecta := {}
 
 
 func setup(bottoms: Array[Vector3]) -> void:
@@ -39,6 +42,33 @@ func set_cell(c: int, gas_amt: float, ejecta_amt: float, glow: float, v_vis: flo
 	var e := glow * 2.5 + gas_amt * 2.0
 	_lights[c].visible = e > 0.02
 	_lights[c].light_energy = e * (0.85 + 0.3 * randf())
+
+
+## 側面破裂口の噴出を pos から dir 向きに作る
+func add_rupture(c: int, pos: Vector3, dir: Vector3) -> void:
+	if _side_gas.has(c):
+		return
+	var g := _make_gas()
+	g.position = pos
+	(g.process_material as ParticleProcessMaterial).direction = dir
+	_side_gas[c] = g
+	var e := _make_ejecta()
+	e.position = pos
+	(e.process_material as ParticleProcessMaterial).direction = dir
+	_side_ejecta[c] = e
+
+
+func set_side(c: int, gas_amt: float, ejecta_amt: float, v_vis: float) -> void:
+	if not _side_gas.has(c):
+		return
+	_emit(_side_gas[c], gas_amt)
+	_emit(_side_ejecta[c], ejecta_amt)
+	var pg := (_side_gas[c] as GPUParticles3D).process_material as ParticleProcessMaterial
+	pg.initial_velocity_min = v_vis * 0.6
+	pg.initial_velocity_max = v_vis
+	var pe := (_side_ejecta[c] as GPUParticles3D).process_material as ParticleProcessMaterial
+	pe.initial_velocity_min = v_vis * 0.5
+	pe.initial_velocity_max = v_vis * 1.2
 
 
 func _emit(p: GPUParticles3D, amt: float) -> void:

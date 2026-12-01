@@ -22,6 +22,8 @@ func _init() -> void:
 	_test_rapid_release()
 	_test_fast_integration()
 	_test_heated_single_fast()
+	_test_can_rupture()
+	_test_pack_rupture()
 	print("Simulation tests: %d checks, %d failures" % [checks, failures])
 	quit(1 if failures else 0)
 
@@ -49,6 +51,8 @@ func _test_vent_pressure() -> void:
 	wide.vent_area_mm2 = 50.0
 	var narrow := Single.new()
 	var large := Single.new(wide)
+	narrow.vent_open = true
+	large.vent_open = true
 	check(absf(large._vent_flow(2e6, 500.0) / narrow._vent_flow(2e6, 500.0) - 2.0) < 1e-6, "vent area must control flow")
 
 
@@ -218,4 +222,77 @@ func _test_heated_single_fast() -> void:
 			check(false, "single fast release must remain stable during venting")
 			return
 	check(s.mass_vented > 0.0, "fast single cell must eject gas")
+	check(s.ruptured and s.peak_p - Single.P_ATM < 2.0 * p.burst_mpa * 1e6, "can rupture must bound the vented pressure (peak %.1f MPa)" % (s.peak_p / 1e6))
 	print("Fast single: onset=%.3fs, peak=%.1fC, vented=%.1fg" % [s.rapid_started_at, s.peak_t - 273.15, s.mass_vented * 1000.0])
+
+
+func set_pressure(s: RefCounted, pressure: float) -> void:
+	s.n_gas = pressure * Single.V_FREE / (Single.R_GAS * s.t_avg)
+
+
+func _test_can_rupture() -> void:
+	check(Params.steel_strength_factor(20.0) == 1.0 and Params.steel_strength_factor(400.0) == 1.0, "steel keeps full strength up to 400 C")
+	check(absf(Params.steel_strength_factor(650.0) - 0.35) < 1e-9 and Params.steel_strength_factor(1300.0) == 0.0, "interpolate EN 1993-1-2 reduction factors")
+	var p := Params.new()
+	check(absf(p.burst_pa(1600.0) - p.burst_mpa * 1e6 * Params.STEEL_STRENGTH_MIN) < 1e-6, "burst pressure keeps a numerical floor")
+	# 缶壁 600 °C（段 j=4）では破裂差圧が 7 × 0.47 = 3.29 MPa に下がり、その段で破れる
+	for pressure in [3.0e6, 3.5e6]:
+		var s := Single.new(p)
+		s.solvent = 0.0
+		for j in Single.NZ:
+			s.temp[j * Single.NR + Single.NR - 1] = 500.0
+		s.temp[4 * Single.NR + Single.NR - 1] = 873.15
+		s._refresh_temperature()
+		set_pressure(s, pressure + Single.P_ATM)
+		s._update_vent(1e-6)
+		check(s.ruptured == (pressure > 3.29e6), "rupture must use the hot-wall burst pressure (%.1f MPaG)" % (pressure / 1e6))
+		if s.ruptured:
+			check(s.rupture_j == 4 and s.rupture_area == p.rupture_area_mm2 and s.has_event("rupture"), "rupture at the hottest wall segment with the initial area")
+	var off := Params.new()
+	off.burst_enabled = false
+	var closed := Single.new(off)
+	closed.solvent = 0.0
+	set_pressure(closed, 50e6)
+	closed._update_vent(1e-6)
+	check(not closed.ruptured and closed.vent_open, "disabled rupture keeps the original vent-only model")
+	# 排気後も破裂差圧を超えていれば広がり、缶の断面積で頭打ち
+	var g := Single.new(p)
+	g.solvent = 0.0
+	g.ruptured = true
+	g.rupture_area = p.rupture_area_mm2
+	g.burst_now = 1e6
+	g.pressure = Single.P_ATM + 1.5e6
+	g._grow_rupture()
+	check(absf(g.rupture_area - p.rupture_area_mm2 * 1.5) < 1e-9, "grow rupture in proportion to the pressure excess")
+	for i in 20:
+		g.pressure = Single.P_ATM + 50e6
+		g._grow_rupture()
+	check(g.rupture_area == Single.RUPTURE_AREA_MAX_MM2, "rupture area is limited to the can cross-section")
+	check(absf(g.rupture_share() - 1.0) < 1e-12, "all flow leaves through the rupture while the vent is closed")
+
+
+func _test_pack_rupture() -> void:
+	var s := Pack.new()
+	s.cell_solvent.fill(0.0)
+	s.p_pack = 200000.0
+	s.temp[s.idx(0, 3, 1)] = 873.15
+	for pressure in [3.0e6, 3.5e6]:
+		s.cell_ngas[0] = (pressure + s.p_pack) * Single.V_FREE / (Single.R_GAS * Single.T_AMB)
+		s._cell_vent(0, 0.0, 1e-6)
+		check((s.cell_rupture[0] == 1) == (pressure > 3.29e6), "pack: rupture uses the cell-to-pack difference and hot wall")
+	check(s.cell_rupture_z[0] == 3 and s.cell_side_share[0] > 0.7, "pack: rupture position and flow share")
+	# 側面噴流は隣接セルの同じ高さの外周ノードへ。断熱シートで減る。
+	var received := {}
+	for case in ["none", "side", "sheet"]:
+		var b := inert_pack()
+		b.impinge_nb = 0.0
+		b.impinge_side = 0.0 if case == "none" else 0.5
+		b.insulation = case == "sheet"
+		b.cell_ngas[3] = 0.01
+		b.cell_rupture[3] = 1
+		b.cell_rupture_z[3] = 3
+		b.cell_rupture_area[3] = 100.0
+		b._step(0.01)
+		received[case] = b.temp[b.idx(4, 3, 1)]
+	check(received.side > received.none + 1e-3, "side jet must heat the neighbour at the rupture height")
+	check(received.sheet < received.side and received.sheet > received.none, "insulation sheets intercept most of the side jet")

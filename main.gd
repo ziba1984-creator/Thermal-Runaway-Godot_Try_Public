@@ -32,6 +32,7 @@ var cut_node: MeshInstance3D
 var vent_dome: MeshInstance3D
 var cell_light: OmniLight3D
 var jet: JetFX
+var side_jet: JetFX       # 缶の側面破裂口からの噴流（破裂時に生成）
 var cam: OrbitCam
 var graph: Graph
 var font: SystemFont
@@ -476,6 +477,27 @@ func _handle_events() -> void:
 				_phase_flash = 1.0
 			"onset":
 				_phase_flash = 1.0
+			"rupture":
+				_spawn_rupture()
+				cam.shake(1.2)
+				_phase_flash = 1.0
+
+
+func _spawn_rupture() -> void:
+	# 破裂した段（j=0 が正極側 = 左）の上側面に裂け目と噴流を置く
+	var x := -H_U * 0.5 + (sim.rupture_j + 0.5) * H_U / Sim.NZ
+	var slit := MeshInstance3D.new()
+	var bm := BoxMesh.new()
+	bm.size = Vector3(H_U / Sim.NZ * 1.6, 0.12, 0.5)
+	slit.mesh = bm
+	slit.material_override = _mat(Color(0.05, 0.04, 0.035), 0.3, 0.9)
+	slit.position = Vector3(x, R_U - 0.02, 0)
+	add_child(slit)
+	side_jet = JetFX.new()
+	side_jet.position = Vector3(x, R_U + 0.1, 0)
+	side_jet.rotation_degrees = Vector3(0, 0, 90)   # ローカル+X（噴出方向）を上(+Y)へ
+	add_child(side_jet)
+	side_jet.trigger_burst()
 
 
 func _spawn_vent_disc() -> void:
@@ -530,21 +552,26 @@ func _update_visuals(delta: float) -> void:
 	var glow := clampf((sim.t_surf - 773.0) / 500.0, 0.0, 1.0)
 	cell_light.light_energy = glow * 4.0
 
-	# 噴流：流量・噴出速度・ガス温度から
-	var flow := sim.n_dot_smooth
+	# 噴流：流量・噴出速度・ガス温度から。弁と破裂口に面積比で分ける。
+	var share := sim.rupture_share()
+	var v_vis := 10.0 + 70.0 * clampf(sim.v_exit_smooth / 550.0, 0.0, 1.0)
+	_set_jet(jet, sim.n_dot_smooth * (1.0 - share) if sim.vent_open else 0.0, v_vis, delta)
+	if side_jet != null:
+		_set_jet(side_jet, sim.n_dot_smooth * share, v_vis, delta)
+
+
+func _set_jet(fx: JetFX, flow: float, v_vis: float, delta: float) -> void:
 	var ignited := sim.has_event("runaway") and (sim.t_gas > 723.0 or sim.t_max > 900.0)
 	var smoke := 0.0
 	var flame := 0.0
 	var sparks := 0.0
-	if sim.vent_open:
-		if ignited:
-			flame = clampf(sqrt(flow / 0.35), 0.0, 1.0)
-			sparks = clampf(sqrt(flow / 0.5), 0.0, 1.0) * (1.0 if sim.soc_avg > 0.05 else 0.3)
-			smoke = clampf(sqrt(flow / 0.01), 0.0, 1.0) * 0.3
-		else:
-			smoke = clampf(sqrt(flow / 0.004), 0.0, 1.0)
-	var v_vis := 10.0 + 70.0 * clampf(sim.v_exit_smooth / 550.0, 0.0, 1.0)
-	jet.set_state(smoke, flame, sparks, v_vis, delta)
+	if ignited:
+		flame = clampf(sqrt(flow / 0.35), 0.0, 1.0)
+		sparks = clampf(sqrt(flow / 0.5), 0.0, 1.0) * (1.0 if sim.soc_avg > 0.05 else 0.3)
+		smoke = clampf(sqrt(flow / 0.01), 0.0, 1.0) * 0.3
+	else:
+		smoke = clampf(sqrt(flow / 0.004), 0.0, 1.0)
+	fx.set_state(smoke, flame, sparks, v_vis, delta)
 
 
 func _fmt_time(t: float) -> String:
@@ -554,6 +581,8 @@ func _fmt_time(t: float) -> String:
 func _update_hud(delta: float) -> void:
 	_phase_flash = maxf(_phase_flash - delta * 0.8, 0.0)
 	phase_label.text = PHASE_TEXT.get(sim.phase, "")
+	if sim.ruptured and sim.phase == "runaway":
+		phase_label.text = "熱暴走 ― 缶の側面が破裂し、弁と破裂口から火炎噴出"
 	var base := Color(1.0, 0.5, 0.3) if sim.phase == "runaway" else Color.WHITE
 	phase_label.add_theme_color_override("font_color", base.lerp(Color(1, 1, 0.4), _phase_flash))
 
@@ -565,5 +594,11 @@ func _update_hud(delta: float) -> void:
 	lines.append("噴出　　　%6.3f mol/s（%5.1f g/s）　速度 %3.0f m/s%s" % [
 		sim.n_dot_smooth, sim.n_dot_smooth * Sim.M_GAS * 1000.0, sim.v_exit_smooth, "（チョーク）" if sim.choked and sim.n_dot_smooth > 0.01 else ""])
 	lines.append("放出質量　%5.1f g　　残存SOC %3.0f %%" % [sim.mass_vented * 1000.0, sim.soc_avg * 100.0])
+	if not sim.parameters.burst_enabled:
+		lines.append("缶　　　　破裂を計算しない")
+	elif sim.ruptured:
+		lines.append("缶　　　　破裂（側面 %d 段目）　破裂口 %4.0f mm²" % [sim.rupture_j + 1, sim.rupture_area])
+	else:
+		lines.append("缶　　　　破裂差圧 %5.2f MPaG（缶壁 %4.0f °C）" % [sim.burst_now / 1e6, sim.t_wall_max - 273.15])
 	lines.append(sim.parameters.summary() + "　[F2 設定]")
 	info_label.text = "\n".join(lines)

@@ -5,6 +5,7 @@ extends RefCounted
 ##  - セパレータ崩壊による内部短絡（電気エネルギーの一部を放出）
 ##  - ガス発生・電解液蒸気圧 → 内圧
 ##  - 負極側の防爆弁：破裂圧で開放、圧縮性オリフィス流れ（チョーク判定あり）で噴出
+##  - 缶の破裂：缶壁の最高温度で強度を下げた破裂差圧を超えると、側面に破裂口が開く
 ## パラメータは文献値ベースの近似。定量予測ではなく現象の流れを示すためのもの。
 ## 参考: Hatchard et al., J. Electrochem. Soc. 148 (2001) A755 / Kim et al., J. Power Sources 170 (2007) 476
 ##       （出典の詳細と独自の調整点は README.md の「参考文献・謝辞」を参照）
@@ -78,6 +79,9 @@ const CP_GAS_MOL := 40.0
 const CD := 0.8
 const GAMMA := 1.3
 const M_GAS := 0.030          # ベントガス平均分子量 kg/mol
+# 破裂口は内圧が破裂差圧を超えている間広がる（裂け目の進展）。上限は缶の断面積（底抜けに相当）
+const RUPTURE_AREA_MAX_MM2 := PI * RADIUS * RADIUS * 1e6
+const RUPTURE_GROWTH_MAX := 2.0   # 1ステップで広がる倍率の上限
 
 # ---------------- 状態 ----------------
 var t := 0.0
@@ -95,6 +99,12 @@ var heater_on := true
 var n_gas := 0.0
 var solvent := SOLVENT0
 var vent_open := false
+var ruptured := false
+var rupture_j := -1       # 破裂した段（缶壁が最も熱い段）
+var rupture_area := 0.0   # 現在の破裂口の面積 mm²
+var burst_now := 0.0      # 現在の缶壁温度での破裂差圧 Pa
+var t_wall_max := T_AMB   # 缶壁（外周ノード）の最高温度
+var _wall_j := 0
 var pressure := P_ATM
 var n_dot_out := 0.0      # mol/s
 var m_dot_out := 0.0      # kg/s
@@ -194,6 +204,7 @@ func _init(settings: Parameters = null) -> void:
 		c_e[k] = 1.0
 		soc[k] = 1.0
 	n_gas = P_ATM * V_FREE / (R_GAS * T_AMB)
+	burst_now = parameters.burst_pa(T_AMB)
 
 
 ## 実時間 duration [s] だけ進める（内部で適応刻み）。上限ステップ数で打ち切る。
@@ -352,6 +363,8 @@ func _step(dt: float) -> void:
 
 	# 3) 内圧と防爆弁
 	_update_vent(dt)
+	peak_p = maxf(peak_p, pressure)   # 排気後の圧力（1ステップ分のガスを溜めた瞬間値ではなく）
+	_grow_rupture()
 	_smooth(dt)
 
 	# ベントガスが持ち去るエンタルピー
@@ -375,17 +388,21 @@ func _update_vent(dt: float) -> void:
 	var p_vap := _p_vap(t_gas)
 	var p_gas := n_gas * R_GAS * t_gas / V_FREE
 	pressure = p_gas + p_vap
-	peak_p = maxf(peak_p, pressure)
 
-	if not vent_open:
+	burst_now = parameters.burst_pa(t_wall_max)
+	if not vent_open and pressure - P_ATM >= parameters.opening_mpa * 1e6:
+		vent_open = true
+		_event("vent")
+	if parameters.burst_enabled and not ruptured and pressure - P_ATM >= burst_now:
+		ruptured = true
+		rupture_j = _wall_j
+		rupture_area = parameters.rupture_area_mm2
+		_event("rupture")
+	if not vent_open and not ruptured:
 		n_dot_out = 0.0
 		m_dot_out = 0.0
 		v_exit = 0.0
-		if pressure - P_ATM >= parameters.opening_mpa * 1e6:
-			vent_open = true
-			_event("vent")
-		else:
-			return
+		return
 
 	var flow := _vent_flow(pressure, t_gas)
 	if flow <= 0.0:
@@ -445,8 +462,34 @@ func _vent_flow(P: float, T: float) -> float:
 	choked = pr < pr_crit
 	pr = maxf(pr, pr_crit)
 	var term := pow(pr, 2.0 / GAMMA) - pow(pr, (GAMMA + 1.0) / GAMMA)
-	var mdot := CD * parameters.vent_area_mm2 * 1e-6 * P * sqrt(2.0 * GAMMA / ((GAMMA - 1.0) * rs * T) * term)
+	var mdot := CD * open_area_m2() * P * sqrt(2.0 * GAMMA / ((GAMMA - 1.0) * rs * T) * term)
 	return mdot / M_GAS
+
+
+## 排気後も破裂差圧を超えていれば裂け目が広がる（流量は面積にほぼ比例）
+func _grow_rupture() -> void:
+	if not ruptured or rupture_area >= RUPTURE_AREA_MAX_MM2:
+		return
+	var ratio := (pressure - P_ATM) / maxf(burst_now, 1.0)
+	if ratio > 1.0:
+		rupture_area = minf(rupture_area * minf(ratio, RUPTURE_GROWTH_MAX), RUPTURE_AREA_MAX_MM2)
+
+
+## 開いている排気口の合計面積 [m²]（防爆弁＋破裂口）
+func open_area_m2() -> float:
+	var a := 0.0
+	if vent_open:
+		a += parameters.vent_area_mm2
+	if ruptured:
+		a += rupture_area
+	return a * 1e-6
+
+
+## 噴出のうち破裂口から出る割合（面積比）
+func rupture_share() -> float:
+	if not ruptured:
+		return 0.0
+	return rupture_area / (rupture_area + (parameters.vent_area_mm2 if vent_open else 0.0))
 
 
 ## 弁出口の噴出速度 [m/s]（チョーク時は音速）
@@ -468,6 +511,7 @@ func _refresh_temperature() -> void:
 	t_max = 0.0
 	t_avg = 0.0
 	t_surf = 0.0
+	t_wall_max = 0.0
 	for j in NZ:
 		for i in NR:
 			var T := temp[j * NR + i]
@@ -475,6 +519,9 @@ func _refresh_temperature() -> void:
 			t_avg += T * cell_vol[i] / v_total
 			if i == NR - 1:
 				t_surf += T / NZ
+				if T > t_wall_max:
+					t_wall_max = T
+					_wall_j = j
 
 
 ## 急速放出の経験的モデル。温度依存反応に代わり、残存量だけを消費する。

@@ -27,6 +27,7 @@ const EVENT_TEXT := {
 	"runaway": "#%d 熱暴走",
 	"cell_vent": "#%d 防爆弁 開放",
 	"pack_vent": "パック圧力解放弁 開放",
+	"cell_rupture": "#%d 缶 側面破裂",
 }
 
 var sim: PackSim
@@ -575,11 +576,31 @@ func _handle_events() -> void:
 				graph.runaway_t[c] = ev[0]
 				cam.shake(0.5)
 				_flash = 1.0
+			"cell_rupture":
+				_spawn_rupture(c)
+				cam.shake(0.7)
+				_flash = 1.0
 			"pack_vent":
 				_launch_vent_disc()
 				jet.trigger_burst()
 				cam.shake(0.8)
 				_flash = 1.0
+
+
+func _spawn_rupture(c: int) -> void:
+	# 破裂した段の、向かいの列（隣接セルが多い内側）に面した側面
+	var p := _cell_pos(c)
+	var dir := Vector3(0, 0, -signf(p.z))
+	var y := CELL_BOTTOM + (sim.cell_rupture_z[c] + 0.5) * H_U / PackSim.NZ
+	var pos := Vector3(p.x, y, p.z) + dir * (R_U + 0.05)
+	var slit := MeshInstance3D.new()
+	var bm := BoxMesh.new()
+	bm.size = Vector3(0.5, H_U / PackSim.NZ * 1.2, 0.12)
+	slit.mesh = bm
+	slit.material_override = _mat(Color(0.05, 0.04, 0.035), 0.3, 0.9)
+	slit.position = pos - dir * 0.03
+	add_child(slit)
+	fx.add_rupture(c, pos, dir)
 
 
 func _launch_vent_disc() -> void:
@@ -625,13 +646,18 @@ func _update_visuals(delta: float) -> void:
 		labels[c].modulate = col
 		labels[c].text = "#%d\n%d°C" % [c + 1, int(tc)]
 		# セル底部の噴出
+		# 弁（底面）と破裂口（側面）に面積比で分ける
+		var share := sim.cell_side_share[c]
 		var nd := sim.cell_ndot_smooth[c]
 		var ej := sim.cell_ejecta_rate[c]
 		var glow := clampf((sim.cell_tavg[c] - 773.0) / 500.0, 0.0, 1.0)
 		glow_sum += glow
-		var gas := clampf(sqrt(nd / 0.15), 0.0, 1.0) * (1.0 if sim.cell_tjet[c] > 600.0 else 0.35)
+		var hot := 1.0 if sim.cell_tjet[c] > 600.0 else 0.35
 		var v_vis := 8.0 + 30.0 * clampf(nd / 0.3, 0.0, 1.0)
-		fx.set_cell(c, gas, clampf(sqrt(ej / 0.004), 0.0, 1.0), glow, v_vis)
+		fx.set_cell(c, clampf(sqrt(nd * (1.0 - share) / 0.15), 0.0, 1.0) * hot,
+			clampf(sqrt(ej * (1.0 - share) / 0.004), 0.0, 1.0), glow, v_vis)
+		fx.set_side(c, clampf(sqrt(nd * share / 0.15), 0.0, 1.0) * hot,
+			clampf(sqrt(ej * share / 0.004), 0.0, 1.0), v_vis)
 		# 上面図
 		pmap.temps_c[c] = tc
 		pmap.runaway[c] = 1 if sim.cell_runaway_t[c] >= 0.0 else 0
@@ -691,7 +717,10 @@ func _update_hud(delta: float) -> void:
 			volt += 3.0 + 1.2 * sim.cell_soc[c]
 	var lines := PackedStringArray()
 	lines.append("経過時間　%s　　再生 ×%s%s" % [_fmt_time(sim.t), str(user_speed), "（一時停止）" if paused else ""])
-	lines.append("熱暴走　　%d / 14 セル　　最高温度 %4.0f °C" % [n, sim.t_max - 273.15])
+	var ruptured := 0
+	for c in NCELL:
+		ruptured += sim.cell_rupture[c]
+	lines.append("熱暴走　　%d / 14 セル　　缶破裂 %d セル　　最高温度 %4.0f °C" % [n, ruptured, sim.t_max - 273.15])
 	lines.append("パック内　%5.1f kPa(ゲージ)　ガス %4.0f °C　%s" % [
 		(sim.p_pack - PackSim.C.P_ATM) / 1000.0, sim.t_pack - 273.15, "弁：開" if sim.pack_vent else "弁：閉（%.0f kPa で開放）" % ((PackSim.P_PACK_BURST - PackSim.C.P_ATM) / 1000.0)])
 	lines.append("外への噴出 %5.3f mol/s　　放出質量 %4.0f g（噴出物 %3.0f g）" % [

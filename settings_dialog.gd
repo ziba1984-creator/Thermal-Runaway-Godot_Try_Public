@@ -12,17 +12,20 @@ const FIELDS := [
 	["heat_fraction", "電気エネルギーが熱になる割合 [0–1]", 0.01],
 	["isc_tau_s", "通常の内部短絡の時定数 [s]", 0.005],
 	["release99_s", "急速モードの99%放出時間 [s]", 0.01],
+	["burst_mpa", "缶の破裂差圧（常温） [MPaG]", 0.1],
+	["rupture_area_mm2", "破裂口の初期面積 [mm²]", 5.0],
 ]
 
 var _for_pack := false
 var _fields := {}
 var _rapid: CheckBox
+var _burst: CheckBox
 var _pressure: Label
 var _description: Label
 
 
 func _ready() -> void:
-	min_size = Vector2i(760, 600)
+	min_size = Vector2i(760, 720)
 	size = min_size
 	exclusive = true
 	get_cancel_button().text = "キャンセル"
@@ -70,6 +73,10 @@ func _ready() -> void:
 	_rapid.text = "急速放出モード（開始温度に達したセル全体に適用）"
 	_rapid.toggled.connect(func(_on: bool) -> void: _update_notes())
 	content.add_child(_rapid)
+	_burst = CheckBox.new()
+	_burst.text = "缶の破裂を計算する（高温で強度が下がり、破裂口は内圧に応じて広がる）"
+	_burst.toggled.connect(func(_on: bool) -> void: _update_notes())
+	content.add_child(_burst)
 	_pressure = Label.new()
 	content.add_child(_pressure)
 	_description = Label.new()
@@ -94,6 +101,7 @@ func _fill(p: Parameters) -> void:
 		# SpinBoxの表示更新を待たずに適用しても古い入力文字列を読まない。
 		_fields[key].get_line_edit().text = str(_fields[key].value)
 	_rapid.set_pressed_no_signal(p.rapid_enabled)
+	_burst.set_pressed_no_signal(p.burst_enabled)
 	_update_notes()
 
 
@@ -102,7 +110,14 @@ func _update_notes() -> void:
 		return
 	_pressure.text = "大気中：%.3f MPaG = %.3f MPa(abs)　パック内：内外差圧で開弁" % [
 		_fields.opening_mpa.value, _fields.opening_mpa.value + 0.101325]
+	if _burst.button_pressed:
+		var b: float = _fields.burst_mpa.value
+		_pressure.text += "
+缶の破裂差圧：常温 %.1f / 500°C %.1f / 700°C %.2f / 900°C %.2f MPaG" % [
+			b, b * Parameters.steel_strength_factor(500.0), b * Parameters.steel_strength_factor(700.0), b * Parameters.steel_strength_factor(900.0)]
 	_fields.release99_s.editable = _rapid.button_pressed
+	_fields.burst_mpa.editable = _burst.button_pressed
+	_fields.rupture_area_mm2.editable = _burst.button_pressed
 	_description.text = (
 		"急速モードは、開始温度に達してから残存する分解反応・短絡エネルギーの99%を指定時間で熱に変え、ガスを生成する経験的モデルです。排気にかかる時間は開口面積と圧力にも依存します。"
 		if _rapid.button_pressed else
@@ -117,6 +132,7 @@ func _apply() -> void:
 		_fields[key].apply()
 		p.set(key, _fields[key].value)
 	p.rapid_enabled = _rapid.button_pressed
+	p.burst_enabled = _burst.button_pressed
 	var settings := get_node("/root/SimulationSettings")
 	if _for_pack:
 		settings.pack = p.validated_copy()

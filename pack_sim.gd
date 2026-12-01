@@ -6,6 +6,7 @@ extends RefCounted
 ##  - 冷却板(上面) / パック内ガス(1ノード) / 筐体(1ノード)
 ##  - 噴流の当たり: 弁から出たガスのエンタルピーの一部を隣接セル底部と床板へ
 ##  - パック圧力解放弁: 破裂圧で開放、オリフィス流れで外へ
+##  - 缶の破裂: 単セルと同じ判定（パック内圧との差圧）。破裂口からの噴流は隣接セルの同じ高さの側面に当たる
 
 const C := preload("res://sim.gd")
 const Parameters := preload("res://cell_parameters.gd")
@@ -36,6 +37,8 @@ const H_GAS := 25.0                # パック内ガスとの熱伝達 W/m2K
 const IMPINGE_NB := 0.3            # 噴流（ガス＋噴出物）エンタルピー → 隣接セル底部（共通ベント流路）
 const IMPINGE_WALL := 0.2          # 同 → 床板
 const IMPINGE_NB_PART := 0.08      # 類焼対策あり（ベント流路を仕切り、噴流を排気側へ導く）
+const IMPINGE_SIDE := 0.5          # 側面破裂の噴流 → 隣接セルの同じ高さの側面（間に遮るものがない）
+const IMPINGE_SIDE_INS := 0.1      # 同（セル間断熱シートが大半を受け止める）
 # 噴出物（電極材の粒）: 熱暴走の進行（SOCの減少）に比例して合計 EJECTA_MASS を噴出し、セルの熱を持ち出す
 const EJECTA_MASS := 0.12          # kg（セル質量の約1/3）
 const CP_SOLID := 1000.0
@@ -58,6 +61,7 @@ var insulation := false
 # 調整用（既定値は定数）
 var g_contact := G_CONTACT
 var impinge_nb := IMPINGE_NB
+var impinge_side := IMPINGE_SIDE
 var t_isc := T_ISC_PACK            # parameters.isc_temp_c から設定。変更は Parameters 経由で行う
 var cooling := true
 
@@ -93,6 +97,12 @@ var cell_tjet := PackedFloat64Array()
 var cell_soc_prev := PackedFloat64Array()
 var cell_ejecta_rate := PackedFloat64Array()   # kg/s
 var cell_ejecta_pending := PackedFloat64Array() # 開弁までセル内に保持する噴出物 [kg]
+var cell_rupture := PackedByteArray()
+var cell_rupture_z := PackedInt32Array()      # 破裂した段（-1 = 未破裂）
+var cell_side_share := PackedFloat64Array()   # 噴出のうち破裂口から出る割合
+var cell_burst := PackedFloat64Array()        # 現在の缶壁温度での破裂差圧 Pa
+var cell_rupture_area := PackedFloat64Array() # 現在の破裂口の面積 mm²
+var cell_p_peak := PackedFloat64Array()       # 排気後のセル内圧の最大 Pa
 var cell_pos := PackedVector2Array()         # (x, z) [m]
 var neighbors: Array = []                    # [a, b, 重み]
 var nb_of: Array = []                        # セルごとの [相手, 重み] 一覧
@@ -143,11 +153,15 @@ func _init(settings: Parameters = null) -> void:
 		a.resize(n)
 		set(arr_name, a)
 	isc.resize(n)
-	for arr_name in ["cell_ngas", "cell_solvent", "cell_p", "cell_ndot", "cell_ndot_smooth", "cell_tavg", "cell_tmax", "cell_soc", "cell_self", "cell_runaway_t", "cell_tjet", "cell_soc_prev", "cell_ejecta_rate", "cell_ejecta_pending"]:
+	for arr_name in ["cell_ngas", "cell_solvent", "cell_p", "cell_ndot", "cell_ndot_smooth", "cell_tavg", "cell_tmax", "cell_soc", "cell_self", "cell_runaway_t", "cell_tjet", "cell_soc_prev", "cell_ejecta_rate", "cell_ejecta_pending", "cell_side_share", "cell_burst", "cell_rupture_area", "cell_p_peak"]:
 		var a := PackedFloat64Array()
 		a.resize(NCELL)
 		set(arr_name, a)
 	cell_vent.resize(NCELL)
+	cell_rupture.resize(NCELL)
+	cell_rupture_z.resize(NCELL)
+	cell_rupture_z.fill(-1)
+	cell_burst.fill(parameters.burst_pa(C.T_AMB))
 
 	_dz = C.HEIGHT / NZ
 	var rc := C.R_CORE
@@ -183,6 +197,7 @@ func _init(settings: Parameters = null) -> void:
 		cell_soc[c] = 1.0
 		cell_soc_prev[c] = 1.0
 		cell_runaway_t[c] = -1.0
+		cell_p_peak[c] = C.P_ATM
 		cell_pos.append(cell_xz(c))
 	n_pack = C.P_ATM * V_PACK / (C.R_GAS * C.T_AMB)
 
@@ -396,7 +411,7 @@ func _step(dt: float) -> void:
 		cell_ndot_smooth[c] = lerpf(cell_ndot_smooth[c], nd, 1.0 - exp(-dt / 0.15))
 		if cell_runaway_t[c] >= 0.0:
 			cell_ejecta_pending[c] += EJECTA_MASS * maxf(cell_soc_prev[c] - cell_soc[c], 0.0)
-		if cell_vent[c] == 0:
+		if cell_vent[c] == 0 and cell_rupture[c] == 0:
 			continue
 		n_in += nd * dt
 		# 噴き出すのは反応している高温部のガス・粒子
@@ -419,17 +434,24 @@ func _step(dt: float) -> void:
 			e_jet += e_ej
 			h_in += e_ej
 		# 噴流の当たり：熱量 [J] で集計し、全セルの放出計算後に反映する。
+		# 弁（底面）と破裂口（側面）に面積比で分ける。
+		var e_side := e_jet * cell_side_share[c]
+		var e_bottom := e_jet - e_side
 		var f_nb := IMPINGE_NB_PART if insulation else impinge_nb
+		var f_side := IMPINGE_SIDE_INS if insulation else impinge_side
 		var wsum := 0.0
 		for nb in nb_of[c]:
 			wsum += float(nb[1])
 		for nb in nb_of[c]:
-			var q: float = f_nb * e_jet * float(nb[1]) / wsum
+			var w: float = float(nb[1]) / wsum
+			var q := f_nb * e_bottom * w
 			# 底部の外周・中心に半々（タブレス集電体で底面と巻回体が熱的に近い）
 			_eimp[idx(int(nb[0]), 0, 1)] += q * 0.5
 			_eimp[idx(int(nb[0]), 0, 0)] += q * 0.5
-		q_wall_imp += IMPINGE_WALL * e_jet / dt
-		h_in -= (f_nb + IMPINGE_WALL) * e_jet
+			if e_side > 0.0:
+				_eimp[idx(int(nb[0]), cell_rupture_z[c], 1)] += f_side * e_side * w
+		q_wall_imp += IMPINGE_WALL * e_bottom / dt
+		h_in -= (f_nb + IMPINGE_WALL) * e_bottom + f_side * e_side
 	for c in NCELL:
 		for z in NZ:
 			for r in 2:
@@ -575,14 +597,32 @@ func _cell_vent(c: int, gas: float, dt: float) -> void:
 	var p := pg + pv
 	cell_p[c] = p
 	cell_ndot[c] = 0.0
-	if cell_vent[c] == 0:
-		if p - p_pack >= parameters.opening_mpa * 1e6:
-			cell_vent[c] = 1
-			events.append([t, "cell_vent", c])
-		else:
-			return
-	var flow := _orifice(p, tg, p_pack, parameters.vent_area_mm2 * 1e-6, C.CD)
+	# 缶壁（外周ノード）の最高温度で破裂差圧を決め、その段を破裂位置とする
+	var wall_t := 0.0
+	var wall_z := 0
+	for z in NZ:
+		var tw := temp[idx(c, z, 1)]
+		if tw > wall_t:
+			wall_t = tw
+			wall_z = z
+	cell_burst[c] = parameters.burst_pa(wall_t)
+	if cell_vent[c] == 0 and p - p_pack >= parameters.opening_mpa * 1e6:
+		cell_vent[c] = 1
+		events.append([t, "cell_vent", c])
+	if parameters.burst_enabled and cell_rupture[c] == 0 and p - p_pack >= cell_burst[c]:
+		cell_rupture[c] = 1
+		cell_rupture_z[c] = wall_z
+		cell_rupture_area[c] = parameters.rupture_area_mm2
+		events.append([t, "cell_rupture", c])
+	if cell_vent[c] == 0 and cell_rupture[c] == 0:
+		cell_p_peak[c] = maxf(cell_p_peak[c], p)
+		return
+	var a_vent := parameters.vent_area_mm2 if cell_vent[c] == 1 else 0.0
+	var a_rup := cell_rupture_area[c]
+	cell_side_share[c] = a_rup / (a_vent + a_rup)
+	var flow := _orifice(p, tg, p_pack, (a_vent + a_rup) * 1e-6, C.CD)
 	if flow <= 0.0:
+		_finish_cell_vent(c)
 		return
 	var x_g := pg / p
 	var n_amb := maxf(p_pack - pv, 0.0) * C.V_FREE / (C.R_GAS * tg)
@@ -594,6 +634,16 @@ func _cell_vent(c: int, gas: float, dt: float) -> void:
 	cell_solvent[c] -= nv_out * dt
 	cell_ndot[c] = ng_out + nv_out
 	cell_p[c] = cell_ngas[c] * C.R_GAS * tg / C.V_FREE + _p_vap(c, tg)
+	_finish_cell_vent(c)
+
+
+func _finish_cell_vent(c: int) -> void:
+	cell_p_peak[c] = maxf(cell_p_peak[c], cell_p[c])
+	# 排気後も破裂差圧を超えていれば裂け目が広がる（単セルと同じ）
+	if cell_rupture[c] == 1 and cell_rupture_area[c] < C.RUPTURE_AREA_MAX_MM2:
+		var ratio := (cell_p[c] - p_pack) / maxf(cell_burst[c], 1.0)
+		if ratio > 1.0:
+			cell_rupture_area[c] = minf(cell_rupture_area[c] * minf(ratio, C.RUPTURE_GROWTH_MAX), C.RUPTURE_AREA_MAX_MM2)
 
 
 ## 圧縮性オリフィス流れ [mol/s]

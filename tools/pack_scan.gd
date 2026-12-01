@@ -18,6 +18,9 @@ func _init() -> void:
 				s.trigger(3)
 				while s.t < 1500.0 and s.phase != "stopped" and s.phase != "all":
 					s.advance(1.0, 1000000)
+				var ruptured := 0
+				for c in PackSim.NCELL:
+					ruptured += s.cell_rupture[c]
 				var times := PackedFloat64Array()
 				for c in PackSim.NCELL:
 					if s.cell_runaway_t[c] >= 0.0:
@@ -26,5 +29,5 @@ func _init() -> void:
 				var hops := PackedStringArray()
 				for x in times:
 					hops.append("%.0f" % x)
-				print("G=%.1f imp=%.2f Tisc=%.0fC -> %2d/14  times=[%s]" % [gc, imp, s.parameters.isc_temp_c, s.runaway_count, ",".join(hops)])
+				print("G=%.1f imp=%.2f Tisc=%.0fC -> %2d/14 缶破裂=%2d  times=[%s]" % [gc, imp, s.parameters.isc_temp_c, s.runaway_count, ruptured, ",".join(hops)])
 	quit()

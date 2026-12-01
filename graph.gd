@@ -7,6 +7,7 @@ const EVENT_NAMES := {
 	"vent": "弁開放",
 	"isc": "内部短絡",
 	"runaway": "熱暴走",
+	"rupture": "缶破裂",
 }
 
 var font: Font
@@ -85,7 +86,8 @@ func _draw() -> void:
 		var x := pr.position.x + pr.size.x * et / t_end
 		draw_dashed_line(Vector2(x, pr.position.y), Vector2(x, pr.end.y), Color(1, 1, 1, 0.35), 1.0, 4.0)
 		var label: String = EVENT_NAMES[key]
-		var yo := 0.0 if key in ["onset", "isc"] else 14.0
+		# 熱暴走の直後に起きやすい缶破裂は3段目に置いて重ならないようにする
+		var yo := 0.0 if key in ["onset", "isc"] else (28.0 if key == "rupture" else 14.0)
 		var lx := x + 3.0
 		if x > pr.end.x - 70.0:
 			lx = x - 3.0 - font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, 12).x
