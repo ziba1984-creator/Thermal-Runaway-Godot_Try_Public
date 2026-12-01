@@ -27,6 +27,11 @@ func _run() -> void:
 			dialog = child
 	check(dialog != null, "menu must offer settings")
 	dialog.show_settings(false)
+	# 開いてそのまま適用しても、既定値が入力欄の刻みで丸められないこと。
+	dialog._apply()
+	for key in Params.LIMITS:
+		check(is_equal_approx(settings.single.get(key), Params.new().get(key)), "applying unchanged defaults must keep %s (got %s)" % [key, settings.single.get(key)])
+	dialog.show_settings(false)
 	var content := dialog.get_child(0)
 	# ConfirmationDialogの内部ボタンは通常get_children()に含まれない。
 	var rapid_button: Button = content.get_child(0).get_child(1)

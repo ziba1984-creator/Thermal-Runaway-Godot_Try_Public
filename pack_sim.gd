@@ -39,6 +39,7 @@ const IMPINGE_NB_PART := 0.08      # 類焼対策あり（ベント流路を仕�
 # 噴出物（電極材の粒）: 熱暴走の進行（SOCの減少）に比例して合計 EJECTA_MASS を噴出し、セルの熱を持ち出す
 const EJECTA_MASS := 0.12          # kg（セル質量の約1/3）
 const CP_SOLID := 1000.0
+const EJECTA_TAU := 1.0            # 開弁前に溜まった噴出物を出し切る時定数 s（1ステップでの一括放出を防ぐ）
 # パック用セルはセラミックコートなしPEセパレータを想定（崩壊温度が低い）
 const T_ISC_PACK := 443.15
 
@@ -57,7 +58,7 @@ var insulation := false
 # 調整用（既定値は定数）
 var g_contact := G_CONTACT
 var impinge_nb := IMPINGE_NB
-var t_isc := T_ISC_PACK
+var t_isc := T_ISC_PACK            # parameters.isc_temp_c から設定。変更は Parameters 経由で行う
 var cooling := true
 
 # ---------------- ノード状態 ----------------
@@ -408,8 +409,10 @@ func _step(dt: float) -> void:
 		var e_jet := maxf(e_gas - nd * dt * C.CP_GAS_MOL * (t_pack - C.T_AMB), 0.0)
 		# 熱暴走中は噴出物がセルの熱を持ち出す（セルから差し引き、噴流に加える）
 		if cell_ejecta_pending[c] > 0.0:
-			var m_ej := cell_ejecta_pending[c]
-			cell_ejecta_pending[c] = 0.0
+			var m_ej := cell_ejecta_pending[c] * (1.0 - exp(-dt / EJECTA_TAU))
+			if cell_ejecta_pending[c] < 1e-5:   # 端数は出し切る
+				m_ej = cell_ejecta_pending[c]
+			cell_ejecta_pending[c] -= m_ej
 			var e_ej := _remove_heat(c, m_ej * CP_SOLID * dT_jet, t_pack)
 			cell_ejecta_rate[c] = m_ej / dt
 			ejecta_mass += m_ej

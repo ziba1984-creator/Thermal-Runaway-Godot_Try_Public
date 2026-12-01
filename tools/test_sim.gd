@@ -58,9 +58,19 @@ func _test_closed_ejecta() -> void:
 	s.advance(0.02, 10000)
 	check(s.cell_vent[3] == 0 and s.ejecta_mass == 0.0 and s.cell_ejecta_rate[3] == 0.0, "closed cells cannot eject solids")
 	check(s.cell_ejecta_pending[3] > 0.0, "retain pending solids until the vent opens")
+	var pending := 0.0
+	var t_pack_before := 0.0
+	var dt := 0.0
 	while s.t < 3.0 and s.cell_vent[3] == 0:
-		s.advance(0.01, 10000)
+		pending = s.cell_ejecta_pending[3]
+		t_pack_before = s.t_pack
+		dt = s.dt_limit()
+		s._step(dt)
 	check(s.cell_vent[3] == 1 and s.ejecta_mass > 0.0, "release retained solids after opening")
+	# 溜めた噴出物は時定数で出す。開弁ステップで一括放出してパック内ガスを跳ねさせない。
+	var max_release := (pending + Pack.EJECTA_MASS * 0.01) * (1.0 - exp(-dt / Pack.EJECTA_TAU))
+	check(s.ejecta_mass <= max_release, "retained solids must not be dumped in a single step (%.1f g > %.1f g)" % [s.ejecta_mass * 1000.0, max_release * 1000.0])
+	check(s.t_pack - t_pack_before < 50.0, "vent opening must not spike pack gas temperature (%.0f K)" % (s.t_pack - t_pack_before))
 	check(s.ejecta_mass <= Pack.EJECTA_MASS, "cannot eject more than the available solid inventory")
 
 

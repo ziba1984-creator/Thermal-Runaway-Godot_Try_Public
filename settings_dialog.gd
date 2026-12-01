@@ -59,7 +59,9 @@ func _ready() -> void:
 		var spin := SpinBox.new()
 		spin.min_value = Parameters.LIMITS[field[0]][0]
 		spin.max_value = Parameters.LIMITS[field[0]][1]
-		spin.step = field[2]
+		# 値は細かい精度で保持し（既定の1.498675 MPaGを丸めない）、矢印だけ扱いやすい刻みにする。
+		spin.step = 0.000001
+		spin.custom_arrow_step = field[2]
 		spin.custom_minimum_size.x = 170
 		grid.add_child(spin)
 		_fields[field[0]] = spin
