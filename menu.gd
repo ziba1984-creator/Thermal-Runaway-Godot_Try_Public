@@ -1,5 +1,6 @@
 extends Control
 ## デモ選択メニュー
+const SettingsDialog := preload("res://settings_dialog.gd")
 
 
 func _ready() -> void:
@@ -36,6 +37,19 @@ func _ready() -> void:
 
 	box.add_child(_button(font, "単セル：外部加熱から熱暴走まで（断面温度）", "res://main.tscn"))
 	box.add_child(_button(font, "密閉パック（14直列）：1本の釘刺しから類焼", "res://pack.tscn"))
+	var settings := SettingsDialog.new()
+	add_child(settings)
+	var row := HBoxContainer.new()
+	row.alignment = BoxContainer.ALIGNMENT_CENTER
+	row.add_theme_constant_override("separation", 16)
+	box.add_child(row)
+	for for_pack in [false, true]:
+		var button := Button.new()
+		button.text = "パックのセル設定" if for_pack else "単セルの設定"
+		button.add_theme_font_override("font", font)
+		button.add_theme_font_size_override("font_size", 18)
+		button.pressed.connect(func() -> void: settings.show_settings(for_pack))
+		row.add_child(button)
 
 	var note := Label.new()
 	note.text = "パラメータは文献値ベースの近似です（定量予測ではありません）"

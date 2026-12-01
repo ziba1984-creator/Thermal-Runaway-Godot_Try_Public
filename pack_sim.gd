@@ -8,6 +8,11 @@ extends RefCounted
 ##  - パック圧力解放弁: 破裂圧で開放、オリフィス流れで外へ
 
 const C := preload("res://sim.gd")
+const Parameters := preload("res://cell_parameters.gd")
+
+var parameters: Parameters
+var cell_rapid := PackedByteArray()
+var cell_rapid_started_at := PackedFloat64Array()
 
 const NCELL := 14
 const COLS := 7
@@ -67,7 +72,7 @@ var soc := PackedFloat64Array()
 var isc := PackedByteArray()
 var _flux := PackedFloat64Array()
 var _gsum := PackedFloat64Array()
-var _qimp := PackedFloat64Array()
+var _eimp := PackedFloat64Array()   # 当ステップ内で受け渡す熱量 [J]
 var _vol := PackedFloat64Array()   # [core, shell]
 var _cap := PackedFloat64Array()   # [core, shell] J/K
 
@@ -86,6 +91,7 @@ var cell_runaway_t := PackedFloat64Array()   # -1 = 未発生
 var cell_tjet := PackedFloat64Array()
 var cell_soc_prev := PackedFloat64Array()
 var cell_ejecta_rate := PackedFloat64Array()   # kg/s
+var cell_ejecta_pending := PackedFloat64Array() # 開弁までセル内に保持する噴出物 [kg]
 var cell_pos := PackedVector2Array()         # (x, z) [m]
 var neighbors: Array = []                    # [a, b, 重み]
 var nb_of: Array = []                        # セルごとの [相手, 重み] 一覧
@@ -124,14 +130,19 @@ var _e_isc_vol := 0.0
 var _dt_diff := 0.2
 
 
-func _init() -> void:
+func _init(settings: Parameters = null) -> void:
+	parameters = (settings if settings != null else Parameters.new(true)).validated_copy()
+	t_isc = parameters.isc_temp_c + 273.15
+	cell_rapid.resize(NCELL)
+	cell_rapid_started_at.resize(NCELL)
+	cell_rapid_started_at.fill(-1.0)
 	var n := NCELL * NZ * 2
-	for arr_name in ["temp", "hist", "c_sei", "c_ne", "t_sei", "alpha", "c_e", "soc", "_flux", "_gsum", "_qimp"]:
+	for arr_name in ["temp", "hist", "c_sei", "c_ne", "t_sei", "alpha", "c_e", "soc", "_flux", "_gsum", "_eimp"]:
 		var a := PackedFloat64Array()
 		a.resize(n)
 		set(arr_name, a)
 	isc.resize(n)
-	for arr_name in ["cell_ngas", "cell_solvent", "cell_p", "cell_ndot", "cell_ndot_smooth", "cell_tavg", "cell_tmax", "cell_soc", "cell_self", "cell_runaway_t", "cell_tjet", "cell_soc_prev", "cell_ejecta_rate"]:
+	for arr_name in ["cell_ngas", "cell_solvent", "cell_p", "cell_ndot", "cell_ndot_smooth", "cell_tavg", "cell_tmax", "cell_soc", "cell_self", "cell_runaway_t", "cell_tjet", "cell_soc_prev", "cell_ejecta_rate", "cell_ejecta_pending"]:
 		var a := PackedFloat64Array()
 		a.resize(NCELL)
 		set(arr_name, a)
@@ -151,7 +162,7 @@ func _init() -> void:
 	_gk = PackedFloat64Array([
 		C.GAS_SEI / (C.C_SEI0 * v_total), C.GAS_NE / (C.C_NE0 * v_total),
 		C.GAS_PE / ((1.0 - C.ALPHA0) * v_total), C.GAS_E / v_total])
-	_e_isc_vol = C.CELL_ENERGY * C.ISC_FRACTION / v_total
+	_e_isc_vol = parameters.electrical_wh * 3600.0 * parameters.heat_fraction / v_total
 
 	for k in n:
 		temp[k] = C.T_AMB
@@ -209,6 +220,8 @@ func idx(c: int, z: int, r: int) -> int:
 
 ## 釘刺し：側面から中心まで貫通（高さ中央3段の外周・中心部で内部短絡）
 func trigger(c: int) -> void:
+	if c < 0 or c >= NCELL:
+		return
 	if isc[idx(c, NZ / 2, 0)] == 1:
 		return
 	for z in range(NZ / 2 - 1, NZ / 2 + 2):
@@ -231,6 +244,12 @@ func advance(duration: float, max_steps := 60) -> void:
 
 func dt_limit() -> float:
 	var dt := minf(_dt_diff, 1.0)
+	if parameters.rapid_enabled:
+		for c in NCELL:
+			if (cell_rapid[c] == 1 and t - cell_rapid_started_at[c] < parameters.release99_s * 3.0
+					or cell_rapid[c] == 0 and cell_tmax[c] >= t_isc - 1.0):
+				dt = minf(dt, parameters.release99_s / 100.0)
+				break
 	if max_rate > 0.0:
 		dt = minf(dt, 8.0 / max_rate)
 	for c in NCELL:
@@ -241,6 +260,7 @@ func dt_limit() -> float:
 	for k in temp.size():
 		if soc[k] > 0.02 and (isc[k] == 1 or temp[k] > t_isc - 20.0):
 			dt = minf(dt, 0.02)
+			dt = minf(dt, parameters.isc_tau_s / 20.0)
 			break
 	return maxf(dt, 1e-5)
 
@@ -251,6 +271,16 @@ func _h_rad(t1: float, t2: float) -> float:
 
 func _step(dt: float) -> void:
 	var n := temp.size()
+	if parameters.rapid_enabled:
+		for c in NCELL:
+			if cell_rapid[c] == 1:
+				continue
+			for z in NZ:
+				for r in 2:
+					if temp[idx(c, z, r)] >= t_isc:
+						cell_rapid[c] = 1
+						cell_rapid_started_at[c] = t
+						_mark_runaway(c, t)
 	var g_gas_sum := 0.0
 	var gt_gas_sum := 0.0
 
@@ -260,7 +290,7 @@ func _step(dt: float) -> void:
 			for r in 2:
 				var k := idx(c, z, r)
 				var T := temp[k]
-				var q := _qimp[k]
+				var q := 0.0
 				var gs := 0.0
 				var ko := k + (1 if r == 0 else -1)
 				q += _g_cs * (temp[ko] - T)
@@ -346,11 +376,8 @@ func _step(dt: float) -> void:
 		cell_soc_prev[c] = cell_soc[c]
 		cell_soc[c] = socsum / vc
 		cell_self[c] = e_self_max
-		if e_self_max > 1.0 and cell_runaway_t[c] < 0.0:
-			cell_runaway_t[c] = t + dt
-			runaway_count += 1
-			last_runaway_t = t + dt
-			events.append([t + dt, "runaway", c])
+		if not parameters.rapid_enabled and e_self_max > 1.0:
+			_mark_runaway(c, t + dt)
 	max_rate = mrate
 	_dt_diff = dt_d
 	t += dt
@@ -359,33 +386,36 @@ func _step(dt: float) -> void:
 	var n_in := 0.0
 	var h_in := 0.0
 	for k in n:
-		_qimp[k] = 0.0
+		_eimp[k] = 0.0
 	var q_wall_imp := 0.0
 	for c in NCELL:
 		cell_ejecta_rate[c] = 0.0
 		_cell_vent(c, cell_gas[c], dt)
 		var nd := cell_ndot[c]
 		cell_ndot_smooth[c] = lerpf(cell_ndot_smooth[c], nd, 1.0 - exp(-dt / 0.15))
-		if nd <= 0.0 and (cell_runaway_t[c] < 0.0 or cell_soc_prev[c] - cell_soc[c] <= 0.0):
+		if cell_runaway_t[c] >= 0.0:
+			cell_ejecta_pending[c] += EJECTA_MASS * maxf(cell_soc_prev[c] - cell_soc[c], 0.0)
+		if cell_vent[c] == 0:
 			continue
 		n_in += nd * dt
-		h_in += nd * C.CP_GAS_MOL * cell_tavg[c] * dt
 		# 噴き出すのは反応している高温部のガス・粒子
 		var t_jet := maxf(cell_tavg[c], 0.3 * cell_tavg[c] + 0.7 * cell_tmax[c])
 		cell_tjet[c] = t_jet
 		var dT_jet := maxf(t_jet - t_pack, 0.0)
-		var e_jet := nd * C.CP_GAS_MOL * dT_jet
+		# 基準温度からの顕熱をセルから差し引く。実際に取り出せた量だけ渡す。
+		var e_gas := _remove_heat(c, nd * dt * C.CP_GAS_MOL * maxf(t_jet - C.T_AMB, 0.0), C.T_AMB)
+		h_in += nd * dt * C.CP_GAS_MOL * C.T_AMB + e_gas
+		var e_jet := maxf(e_gas - nd * dt * C.CP_GAS_MOL * (t_pack - C.T_AMB), 0.0)
 		# 熱暴走中は噴出物がセルの熱を持ち出す（セルから差し引き、噴流に加える）
-		var dsoc := maxf(cell_soc_prev[c] - cell_soc[c], 0.0)
-		if cell_runaway_t[c] >= 0.0 and dsoc > 0.0:
-			var m_ej := EJECTA_MASS * dsoc
-			var e_ej := m_ej * CP_SOLID * dT_jet / dt
+		if cell_ejecta_pending[c] > 0.0:
+			var m_ej := cell_ejecta_pending[c]
+			cell_ejecta_pending[c] = 0.0
+			var e_ej := _remove_heat(c, m_ej * CP_SOLID * dT_jet, t_pack)
 			cell_ejecta_rate[c] = m_ej / dt
 			ejecta_mass += m_ej
-			_remove_heat(c, e_ej * dt)
 			e_jet += e_ej
-			h_in += e_ej * dt
-		# 噴流の当たり（次ステップで反映）
+			h_in += e_ej
+		# 噴流の当たり：熱量 [J] で集計し、全セルの放出計算後に反映する。
 		var f_nb := IMPINGE_NB_PART if insulation else impinge_nb
 		var wsum := 0.0
 		for nb in nb_of[c]:
@@ -393,10 +423,16 @@ func _step(dt: float) -> void:
 		for nb in nb_of[c]:
 			var q: float = f_nb * e_jet * float(nb[1]) / wsum
 			# 底部の外周・中心に半々（タブレス集電体で底面と巻回体が熱的に近い）
-			_qimp[idx(int(nb[0]), 0, 1)] += q * 0.5
-			_qimp[idx(int(nb[0]), 0, 0)] += q * 0.5
-		q_wall_imp += IMPINGE_WALL * e_jet
-		h_in -= (f_nb + IMPINGE_WALL) * e_jet * dt
+			_eimp[idx(int(nb[0]), 0, 1)] += q * 0.5
+			_eimp[idx(int(nb[0]), 0, 0)] += q * 0.5
+		q_wall_imp += IMPINGE_WALL * e_jet / dt
+		h_in -= (f_nb + IMPINGE_WALL) * e_jet
+	for c in NCELL:
+		for z in NZ:
+			for r in 2:
+				var k := idx(c, z, r)
+				temp[k] += _eimp[k] / _cap[r]
+		_refresh_cell_temperature(c)
 	n_smoke += n_in
 
 	# 4) パック内ガス（後退オイラー）
@@ -442,22 +478,47 @@ func _step(dt: float) -> void:
 
 
 ## セルから熱量 e [J] を、周囲より高い分に比例して差し引く
-func _remove_heat(c: int, e: float) -> void:
+func _remove_heat(c: int, e: float, reference_t: float) -> float:
 	var w := 0.0
 	for z in NZ:
 		for r in 2:
-			w += _cap[r] * maxf(temp[idx(c, z, r)] - t_pack, 0.0)
-	if w <= 0.0:
-		return
-	var f := minf(e / w, 0.5)
+			w += _cap[r] * maxf(temp[idx(c, z, r)] - reference_t, 0.0)
+	if w <= 0.0 or e <= 0.0:
+		return 0.0
+	var f := minf(e / w, 1.0)
 	for z in NZ:
 		for r in 2:
 			var k := idx(c, z, r)
-			temp[k] -= f * maxf(temp[k] - t_pack, 0.0)
+			temp[k] -= f * maxf(temp[k] - reference_t, 0.0)
+	return f * w
+
+
+func _mark_runaway(c: int, at_time: float) -> void:
+	if cell_runaway_t[c] >= 0.0:
+		return
+	cell_runaway_t[c] = at_time
+	runaway_count += 1
+	last_runaway_t = at_time
+	events.append([at_time, "runaway", c])
+
+
+func _refresh_cell_temperature(c: int) -> void:
+	var tsum := 0.0
+	var tmax := 0.0
+	for z in NZ:
+		for r in 2:
+			var k := idx(c, z, r)
+			tsum += temp[k] * _vol[r]
+			tmax = maxf(tmax, temp[k])
+			hist[k] = maxf(hist[k], temp[k])
+	cell_tavg[c] = tsum / ((_vol[0] + _vol[1]) * NZ)
+	cell_tmax[c] = tmax
 
 
 ## 1ノードの反応。戻り値 x=発熱 J/m3, y=ガス mol/m3
 func _react(k: int, T: float, dt: float) -> Vector2:
+	if cell_rapid[k / (NZ * 2)] == 1:
+		return C.release_remaining(self, k, dt, _gk, _e_isc_vol)
 	var e := 0.0
 	var g := 0.0
 	if T > 320.0:
@@ -492,7 +553,7 @@ func _react(k: int, T: float, dt: float) -> Vector2:
 	if isc[k] == 0 and T > t_isc:
 		isc[k] = 1
 	if isc[k] == 1 and soc[k] > 1e-6:
-		var sn := soc[k] * exp(-dt / C.TAU_ISC)
+		var sn := soc[k] * exp(-dt / parameters.isc_tau_s)
 		e += _e_isc_vol * (soc[k] - sn)
 		soc[k] = sn
 	return Vector2(e, g)
@@ -512,12 +573,12 @@ func _cell_vent(c: int, gas: float, dt: float) -> void:
 	cell_p[c] = p
 	cell_ndot[c] = 0.0
 	if cell_vent[c] == 0:
-		if p >= C.P_BURST:
+		if p - p_pack >= parameters.opening_mpa * 1e6:
 			cell_vent[c] = 1
 			events.append([t, "cell_vent", c])
 		else:
 			return
-	var flow := _orifice(p, tg, p_pack, C.VENT_AREA, C.CD)
+	var flow := _orifice(p, tg, p_pack, parameters.vent_area_mm2 * 1e-6, C.CD)
 	if flow <= 0.0:
 		return
 	var x_g := pg / p

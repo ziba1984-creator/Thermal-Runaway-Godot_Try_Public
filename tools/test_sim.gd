@@ -1,0 +1,211 @@
+extends SceneTree
+## 回帰テスト: godot --headless --path . -s res://tools/test_sim.gd
+const Single := preload("res://sim.gd")
+const Pack := preload("res://pack_sim.gd")
+const Params := preload("res://cell_parameters.gd")
+var failures := 0
+var checks := 0
+
+
+func check(ok: bool, description: String) -> void:
+	checks += 1
+	if not ok:
+		failures += 1
+		push_error(description)
+
+
+func _init() -> void:
+	_test_vent_pressure()
+	_test_closed_ejecta()
+	_test_heat_transfer()
+	_test_parameters()
+	_test_rapid_release()
+	_test_fast_integration()
+	_test_heated_single_fast()
+	print("Simulation tests: %d checks, %d failures" % [checks, failures])
+	quit(1 if failures else 0)
+
+
+func _test_vent_pressure() -> void:
+	var p := Params.new()
+	p.opening_mpa = 1.0
+	var s := Single.new(p)
+	s.solvent = 0.0
+	for pressure in [1.09e6, 1.11e6]:
+		s.n_gas = pressure * Single.V_FREE / (Single.R_GAS * s.t_avg)
+		s._update_vent(0.001)
+		check(s.vent_open == (pressure > 1.101325e6), "single: opening pressure must be gauge, not absolute")
+	s.n_gas = 0.5 * Single.P_ATM * Single.V_FREE / (Single.R_GAS * s.t_avg)
+	s._update_vent(0.01)
+	check(absf(s.pressure - Single.P_ATM) < 1e-6 and s.n_dot_out == 0.0, "open vent must admit air below ambient pressure")
+	var pack := Pack.new(p)
+	pack.cell_solvent.fill(0.0)
+	pack.p_pack = 150000.0
+	for pressure in [1.14e6, 1.16e6]:
+		pack.cell_ngas[0] = pressure * Single.V_FREE / (Single.R_GAS * Single.T_AMB)
+		pack._cell_vent(0, 0.0, 0.001)
+		check((pack.cell_vent[0] == 1) == (pressure > 1.15e6), "pack: use the cell-to-pack pressure difference")
+	var wide := Params.new()
+	wide.vent_area_mm2 = 50.0
+	var narrow := Single.new()
+	var large := Single.new(wide)
+	check(absf(large._vent_flow(2e6, 500.0) / narrow._vent_flow(2e6, 500.0) - 2.0) < 1e-6, "vent area must control flow")
+
+
+func _test_closed_ejecta() -> void:
+	var s := Pack.new()
+	s.trigger(3)
+	s.advance(0.02, 10000)
+	check(s.cell_vent[3] == 0 and s.ejecta_mass == 0.0 and s.cell_ejecta_rate[3] == 0.0, "closed cells cannot eject solids")
+	check(s.cell_ejecta_pending[3] > 0.0, "retain pending solids until the vent opens")
+	while s.t < 3.0 and s.cell_vent[3] == 0:
+		s.advance(0.01, 10000)
+	check(s.cell_vent[3] == 1 and s.ejecta_mass > 0.0, "release retained solids after opening")
+	check(s.ejecta_mass <= Pack.EJECTA_MASS, "cannot eject more than the available solid inventory")
+
+
+func inert_pack() -> RefCounted:
+	var s := Pack.new()
+	s.c_sei.fill(0.0)
+	s.c_ne.fill(0.0)
+	s.alpha.fill(1.0)
+	s.c_e.fill(0.0)
+	s.soc.fill(0.0)
+	s.cell_soc.fill(0.0)
+	s.cell_soc_prev.fill(0.0)
+	s.cell_solvent.fill(0.0)
+	for z in Pack.NZ:
+		for r in 2:
+			s.temp[s.idx(3, z, r)] = 400.0
+	return s
+
+
+func cell_heat(s: RefCounted, c: int) -> float:
+	var e := 0.0
+	for z in Pack.NZ:
+		for r in 2:
+			e += s._cap[r] * (s.temp[s.idx(c, z, r)] - Single.T_AMB)
+	return e
+
+
+func _test_heat_transfer() -> void:
+	var a := inert_pack()
+	var b := inert_pack()
+	b.cell_ngas[3] = 0.01
+	a._step(0.01)
+	b._step(0.01)
+	var removed := cell_heat(a, 3) - cell_heat(b, 3)
+	var expected: float = b.cell_ndot[3] * 0.01 * Single.CP_GAS_MOL * (b.cell_tjet[3] - Single.T_AMB)
+	check(removed > 0.0 and absf(removed - expected) < 1e-5, "gas enthalpy must be debited from the source cell")
+	# 同じ放出ステップで、供給側から引いた量が隣接セルに届くこと。
+	# 刻みを20倍変えても、次ステップへの熱の持越しは発生しない。
+	for dt in [0.02, 0.001]:
+		a = inert_pack()
+		b = inert_pack()
+		a.cell_ngas[3] = 0.01
+		b.cell_ngas[3] = 0.01
+		a.impinge_nb = 0.0
+		b.impinge_nb = 0.3
+		a._step(dt)
+		b._step(dt)
+		var received := 0.0
+		var allocated := 0.0
+		for c in Pack.NCELL:
+			if c != 3:
+				received += cell_heat(b, c) - cell_heat(a, c)
+		for e in b._eimp:
+			allocated += e
+		check(allocated > 0.0 and absf(received - allocated) < 1e-5, "jet transfer must conserve joules within the same step")
+	var limited := inert_pack()
+	var available := cell_heat(limited, 3)
+	var taken: float = limited._remove_heat(3, available * 10.0, Single.T_AMB)
+	check(absf(taken - available) < 1e-5 and absf(cell_heat(limited, 3)) < 1e-5, "return only the heat actually removed when energy-limited")
+
+
+func _test_parameters() -> void:
+	var p := Params.new(true)
+	check(p.isc_temp_c == 170.0 and Params.new().isc_temp_c == 200.0, "keep original single/pack temperature defaults")
+	p.release99_s = 0.0
+	p.vent_area_mm2 = -1.0
+	p.opening_mpa = NAN
+	var s := Single.new(p)
+	check(s.parameters.release99_s > 0.0 and s.parameters.vent_area_mm2 > 0.0 and is_finite(s.parameters.opening_mpa), "sanitize invalid parameters")
+	p.electrical_wh = 1.0
+	check(s.parameters.electrical_wh != p.electrical_wh, "simulation settings must be isolated snapshots")
+
+
+func remaining_energy(s: RefCounted, k: int, electrical: float) -> float:
+	return Single.H_SEI * Single.W_C * s.c_sei[k] + Single.H_NE * Single.W_C * s.c_ne[k] + Single.H_PE * Single.W_P * (1.0 - s.alpha[k]) + Single.H_E * Single.W_E * s.c_e[k] + electrical * s.soc[k]
+
+
+func _test_rapid_release() -> void:
+	var p := Params.new()
+	p.use_rapid_preset()
+	for s in [Single.new(p), Pack.new(p)]:
+		var initial := remaining_energy(s, 0, s._e_isc_vol)
+		var released := 0.0
+		# 不均等な刻みでも合計0.1秒で99%。温度依存反応との二重加算なし。
+		for dt in [0.001, 0.009, 0.02, 0.07]:
+			released += Single.release_remaining(s, 0, dt, s._gk, s._e_isc_vol).x
+		check(absf(remaining_energy(s, 0, s._e_isc_vol) / initial - 0.01) < 1e-7, "99% of remaining chemical and electrical energy must release in 0.1 seconds")
+		check(absf(released / initial - 0.99) < 1e-6, "rapid release must conserve the configured inventory")
+	# 急速設定は開始温度に達するまで従来の反応を変更しない。
+	var normal := Params.new()
+	p.heat_fraction = normal.heat_fraction
+	p.opening_mpa = normal.opening_mpa
+	var a := Single.new(normal)
+	var b := Single.new(p)
+	a.advance(5.0, 10000)
+	b.advance(5.0, 10000)
+	check(not b.rapid_active and absf(a.t_avg - b.t_avg) < 1e-8 and absf(a.pressure - b.pressure) < 1e-6, "preserve pre-runaway heating and vent behavior")
+	# 1ノードだけが開始温度に達しても、対象セルの全体を放出させる。
+	b.temp[0] = p.isc_temp_c + 273.15
+	b.advance(0.1, 100000)
+	check(b.rapid_active and b.soc_avg < 0.01001, "single: rapid mode must cover the entire cell")
+	var pack := Pack.new(p)
+	pack.temp[pack.idx(3, 2, 0)] = p.isc_temp_c + 273.15
+	pack.advance(0.1, 100000)
+	check(pack.cell_rapid[3] == 1 and pack.cell_soc[3] < 0.01001 and pack.cell_rapid[0] == 0, "pack: activate only the triggered cell, but release its full inventory")
+
+
+func _test_fast_integration() -> void:
+	var p := Params.new(true)
+	p.use_rapid_preset()
+	var s := Pack.new(p)
+	s.trigger(3)
+	s.advance(0.02, 100000)
+	check(s.runaway_count == 0 and not s.cell_rapid[3], "rapid mode must not report runaway before the configured temperature")
+	while s.t < 8.0:
+		s.advance(0.05, 100000)
+		var valid := is_finite(s.p_pack) and is_finite(s.t_pack) and s.t_pack > 0.0
+		for T in s.temp:
+			valid = valid and is_finite(T) and T > 0.0
+		if not valid:
+			check(false, "fast integration must remain finite and above absolute zero")
+			return
+	check(s.cell_rapid[3] == 1 and s.cell_soc[3] < 0.01 and s.mass_out > 0.0, "fast preset must ignite and vent in an integrated nail test")
+	print("Fast pack at %.2fs: runaway=%d, peak current T=%.1fC, pack P=%.1fkPaG" % [s.t, s.runaway_count, s.t_max - 273.15, (s.p_pack - Single.P_ATM) / 1000.0])
+
+
+func _test_heated_single_fast() -> void:
+	var p := Params.new()
+	p.use_rapid_preset()
+	var s := Single.new(p)
+	while s.t < 800.0 and not s.rapid_active:
+		s.advance(0.05, 100000)
+	check(s.rapid_active and s.vent_open, "heated single cell must open its vent and enter rapid mode")
+	if not s.rapid_active:
+		return
+	s.advance(maxf(s.rapid_started_at + p.release99_s - s.t, 0.0), 100000)
+	check(absf(s.soc_avg - 0.01) < 0.00001, "heated cell must discharge 99% in the selected time")
+	var end := s.t + 2.0
+	while s.t < end:
+		s.advance(0.02, 100000)
+		var valid := is_finite(s.pressure) and s.pressure >= Single.P_ATM - 1e-6
+		for T in s.temp:
+			valid = valid and is_finite(T) and T > 0.0
+		if not valid:
+			check(false, "single fast release must remain stable during venting")
+			return
+	check(s.mass_vented > 0.0, "fast single cell must eject gas")
+	print("Fast single: onset=%.3fs, peak=%.1fC, vented=%.1fg" % [s.rapid_started_at, s.peak_t - 273.15, s.mass_vented * 1000.0])

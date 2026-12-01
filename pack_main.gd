@@ -9,6 +9,7 @@ const PackFX := preload("res://pack_fx.gd")
 const PackGraph := preload("res://pack_graph.gd")
 const PackMap := preload("res://pack_map.gd")
 const OrbitCam := preload("res://orbit_camera.gd")
+const SettingsDialog := preload("res://settings_dialog.gd")
 
 const NCELL := 14
 const R_U := 2.3
@@ -58,7 +59,6 @@ var pmap: PackMap
 
 var paused := false
 var user_speed := 1.0
-var time_scale := 1.0
 var cutaway := true
 var thermal_view := false
 var resin_holder := false
@@ -75,7 +75,7 @@ var frame_count := 0
 
 
 func _ready() -> void:
-	sim = PackSim.new()
+	sim = PackSim.new(SimulationSettings.pack)
 	font = SystemFont.new()
 	font.font_names = PackedStringArray(["Yu Gothic UI", "Meiryo", "MS Gothic", "sans-serif"])
 	_build_environment()
@@ -116,7 +116,6 @@ func _ready() -> void:
 			while sim.t < warp - 1e-6:
 				sim.advance(minf(0.25, warp - sim.t), 1000000)
 				_record()
-			time_scale = 0.5
 		elif arg.begins_with("--screenshot="):
 			screenshot_path = arg.get_slice("=", 1)
 		elif arg.begins_with("--frames="):
@@ -437,8 +436,6 @@ func _nail(c: int) -> void:
 	if c < 0 or c >= NCELL or sim.cell_runaway_t[c] >= 0.0:
 		return
 	sim.trigger(c)
-	if time_scale > 1.0:
-		time_scale = 1.0
 
 
 func _apply_settings() -> void:
@@ -454,7 +451,7 @@ func _apply_settings() -> void:
 		"クリック（3D／上面図）釘刺し　N  #4 に釘刺し",
 		"H ホルダー：%s　I 断熱シート＋流路仕切り：%s" % ["樹脂" if resin_holder else "アルミ", "あり" if sim.insulation else "なし"],
 		"K 冷却：%s　T 表示：%s　C 筐体：%s" % ["ON" if sim.cooling else "OFF", "サーモ" if thermal_view else "実写", "透視" if cutaway else "閉"],
-		"Space 一時停止　↑↓ 再生速度　R 最初から　Esc メニュー",
+		"Space 一時停止　↑↓ 再生速度　F2 セル設定　R 最初から　Esc メニュー",
 		"左ドラッグ 回転　右ドラッグ 移動　ホイール ズーム"]))
 
 
@@ -481,6 +478,8 @@ func _unhandled_input(event: InputEvent) -> void:
 	if key == null or not key.pressed or key.echo:
 		return
 	match key.physical_keycode:
+		KEY_F2:
+			_open_settings()
 		KEY_N:
 			_nail(3)
 		KEY_H:
@@ -496,7 +495,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		KEY_SPACE:
 			paused = not paused
 		KEY_UP:
-			user_speed = minf(user_speed * 2.0, 16.0)
+			user_speed = minf(user_speed * 2.0, 128.0)
 		KEY_DOWN:
 			user_speed = maxf(user_speed * 0.5, 0.0625)
 		KEY_R:
@@ -526,8 +525,7 @@ func _pick(screen_pos: Vector2) -> int:
 # ------------------------------------------------------------
 func _process(delta: float) -> void:
 	if not paused and sim.triggered_cell >= 0:
-		_update_time_scale(delta)
-		sim.advance(delta * time_scale * user_speed, 60)
+		sim.advance(delta * user_speed, 60)
 		_record()
 	_handle_events()
 	_update_visuals(delta)
@@ -539,18 +537,16 @@ func _process(delta: float) -> void:
 			get_tree().quit()
 
 
-func _update_time_scale(delta: float) -> void:
-	var target := clampf(15.0 / maxf(sim.max_rate, 1e-4), 0.25, 60.0)
-	var active := sim.pack_ndot_smooth > 0.02
-	for c in NCELL:
-		if sim.cell_ndot_smooth[c] > 0.02 or sim.cell_ejecta_rate[c] > 1e-4:
-			active = true
-	if active:
-		target = minf(target, 0.5)
-	if sim.phase in ["stopped", "burnt"]:
-		target = clampf(target, 5.0, 30.0)
-	var k := 1.0 - exp(-(8.0 if target < time_scale else 1.0) * delta)
-	time_scale = exp(lerpf(log(time_scale), log(target), k))
+func _open_settings() -> void:
+	var was_paused := paused
+	paused = true
+	var dialog := SettingsDialog.new()
+	add_child(dialog)
+	dialog.settings_applied.connect(func() -> void: get_tree().reload_current_scene())
+	dialog.canceled.connect(func() -> void:
+		paused = was_paused
+		dialog.queue_free())
+	dialog.show_settings(true, true)
 
 
 func _record() -> void:
@@ -694,13 +690,14 @@ func _update_hud(delta: float) -> void:
 		if sim.cell_runaway_t[c] < 0.0:
 			volt += 3.0 + 1.2 * sim.cell_soc[c]
 	var lines := PackedStringArray()
-	lines.append("経過時間　%s　　再生 ×%.2f%s" % [_fmt_time(sim.t), time_scale * user_speed, "（一時停止）" if paused else ""])
+	lines.append("経過時間　%s　　再生 ×%s%s" % [_fmt_time(sim.t), str(user_speed), "（一時停止）" if paused else ""])
 	lines.append("熱暴走　　%d / 14 セル　　最高温度 %4.0f °C" % [n, sim.t_max - 273.15])
 	lines.append("パック内　%5.1f kPa(ゲージ)　ガス %4.0f °C　%s" % [
 		(sim.p_pack - PackSim.C.P_ATM) / 1000.0, sim.t_pack - 273.15, "弁：開" if sim.pack_vent else "弁：閉（%.0f kPa で開放）" % ((PackSim.P_PACK_BURST - PackSim.C.P_ATM) / 1000.0)])
 	lines.append("外への噴出 %5.3f mol/s　　放出質量 %4.0f g（噴出物 %3.0f g）" % [
 		sim.pack_ndot_smooth, sim.mass_out * 1000.0 + sim.ejecta_mass * 1000.0, sim.ejecta_mass * 1000.0])
 	lines.append("パック電圧 %5.1f V（14直列）" % volt)
+	lines.append(sim.parameters.summary() + "　[F2 設定]")
 	info_label.text = "\n".join(lines)
 
 	var start := maxi(_log.size() - 10, 0)

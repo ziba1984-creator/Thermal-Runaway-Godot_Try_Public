@@ -13,6 +13,11 @@ const R_GAS := 8.314
 const T_AMB := 298.15
 const P_ATM := 101325.0
 const SIGMA := 5.670e-8
+const Parameters := preload("res://cell_parameters.gd")
+
+var parameters: Parameters
+var rapid_active := false
+var rapid_started_at := -1.0
 
 # --- 形状 [m] ---
 const RADIUS := 0.023     # 直径46mm
@@ -54,11 +59,7 @@ const E_E := 2.74e5
 const H_E := 1.55e5
 const W_E := 406.9
 
-# --- 内部短絡 ---
-const T_ISC := 473.15                       # セパレータ崩壊温度
-const CELL_ENERGY := 26.0 * 3.6 * 3600.0    # 26Ah × 3.6V
-const ISC_FRACTION := 0.35                  # 短絡で熱になる割合
-const TAU_ISC := 2.0                        # 放電の時定数 s
+# 内部短絡の温度・エネルギー・時定数は cell_parameters.gd で設定する。
 
 # --- ガス ---
 const V_FREE := 6.6e-6        # 内部の空隙体積 m3
@@ -73,8 +74,7 @@ const P_VAP_MAX := 4.0e6
 const CP_GAS_MOL := 40.0
 
 # --- 防爆弁 ---
-const P_BURST := 1.6e6        # 開放圧 Pa(abs)
-const VENT_AREA := 25.0e-6    # 有効開口面積 m2
+# 開弁差圧・開口面積は cell_parameters.gd で設定する。
 const CD := 0.8
 const GAMMA := 1.3
 const M_GAS := 0.030          # ベントガス平均分子量 kg/mol
@@ -136,9 +136,11 @@ var _gk_ne := 0.0
 var _gk_pe := 0.0
 var _gk_e := 0.0
 var _e_isc_vol := 0.0
+var _gk := PackedFloat64Array()
 
 
-func _init() -> void:
+func _init(settings: Parameters = null) -> void:
+	parameters = (settings if settings != null else Parameters.new()).validated_copy()
 	var n := NR * NZ
 	for arr_name in ["temp", "temp_hist_max", "c_sei", "c_ne", "t_sei", "alpha", "c_e", "soc", "_flux"]:
 		var a := PackedFloat64Array()
@@ -179,7 +181,8 @@ func _init() -> void:
 	_gk_ne = GAS_NE / (C_NE0 * v_total)
 	_gk_pe = GAS_PE / ((1.0 - ALPHA0) * v_total)
 	_gk_e = GAS_E / v_total
-	_e_isc_vol = CELL_ENERGY * ISC_FRACTION / v_total
+	_e_isc_vol = parameters.electrical_wh * 3600.0 * parameters.heat_fraction / v_total
+	_gk = PackedFloat64Array([_gk_sei, _gk_ne, _gk_pe, _gk_e])
 
 	for k in n:
 		temp[k] = T_AMB
@@ -206,6 +209,11 @@ func advance(duration: float, max_steps := 40) -> void:
 
 func dt_limit() -> float:
 	var dt := dt_diff
+	if parameters.rapid_enabled and ((rapid_active and t - rapid_started_at < parameters.release99_s * 3.0)
+			or (not rapid_active and t_max >= parameters.isc_temp_c + 272.15)):
+		dt = minf(dt, parameters.release99_s / 100.0)
+	if t_max > parameters.isc_temp_c + 253.15 and soc_avg > 1e-6:
+		dt = minf(dt, parameters.isc_tau_s / 20.0)
 	if max_rate > 0.0:
 		dt = minf(dt, 8.0 / max_rate)
 	if vent_open and n_dot_out > 1e-3:
@@ -221,8 +229,17 @@ func _h(T: float) -> float:
 
 
 func _step(dt: float) -> void:
-	var heater_q := HEATER_POWER / heater_count if heater_on else 0.0
 	var rcp := RHO * CP
+	if parameters.rapid_enabled and not rapid_active:
+		for T in temp:
+			if T >= parameters.isc_temp_c + 273.15:
+				rapid_active = true
+				rapid_started_at = t
+				_event("isc")
+				_event("runaway")
+				heater_on = false
+				break
+	var heater_q := HEATER_POWER / heater_count if heater_on else 0.0
 
 	# 1) 熱伝導・境界（旧温度で評価）
 	for j in NZ:
@@ -262,7 +279,11 @@ func _step(dt: float) -> void:
 			var v := cell_vol[i]
 			var e := 0.0   # J/m3
 			var g := 0.0   # mol/m3
-			if T > 320.0:
+			if rapid_active:
+				var released := release_remaining(self, idx, dt, _gk, _e_isc_vol)
+				e = released.x
+				g = released.y
+			elif T > 320.0:
 				var inv_rt := 1.0 / (R_GAS * T)
 				# SEI分解
 				var c := c_sei[idx]
@@ -296,11 +317,11 @@ func _step(dt: float) -> void:
 					g += _gk_e * (c - cn)
 					c_e[idx] = cn
 				# 内部短絡
-				if isc[idx] == 0 and T > T_ISC:
+				if isc[idx] == 0 and T > parameters.isc_temp_c + 273.15:
 					isc[idx] = 1
 					_event("isc")
 				if isc[idx] == 1 and soc[idx] > 1e-6:
-					var sn := soc[idx] * exp(-dt / TAU_ISC)
+					var sn := soc[idx] * exp(-dt / parameters.isc_tau_s)
 					e += _e_isc_vol * (soc[idx] - sn)
 					soc[idx] = sn
 			var d_self := e / rcp
@@ -336,9 +357,10 @@ func _step(dt: float) -> void:
 	# ベントガスが持ち去るエンタルピー
 	if n_dot_out > 0.0 and t_avg > T_AMB + 1.0:
 		var e_loss := n_dot_out * dt * CP_GAS_MOL * (t_avg - T_AMB)
-		var k_loss := e_loss / (rcp * v_total * (t_avg - T_AMB))
+		var k_loss := minf(e_loss / (rcp * v_total * (t_avg - T_AMB)), 1.0)
 		for idx in temp.size():
 			temp[idx] -= k_loss * (temp[idx] - T_AMB)
+	_refresh_temperature()
 
 	_update_phase()
 
@@ -359,7 +381,7 @@ func _update_vent(dt: float) -> void:
 		n_dot_out = 0.0
 		m_dot_out = 0.0
 		v_exit = 0.0
-		if pressure >= P_BURST:
+		if pressure - P_ATM >= parameters.opening_mpa * 1e6:
 			vent_open = true
 			_event("vent")
 		else:
@@ -370,6 +392,8 @@ func _update_vent(dt: float) -> void:
 		n_dot_out = 0.0
 		m_dot_out = 0.0
 		v_exit = 0.0
+		choked = false
+		_equalize_pressure()
 		return
 	v_exit = _exit_velocity(pressure, t_gas)
 
@@ -388,6 +412,10 @@ func _update_vent(dt: float) -> void:
 	n_dot_out = ng_out + nv_out
 	m_dot_out = n_dot_out * M_GAS
 	mass_vented += m_dot_out * dt
+	_equalize_pressure()
+
+
+func _equalize_pressure() -> void:
 	# 弁が開いている以上、大気圧を下回ったら外気が入る
 	var n_floor := maxf(P_ATM - _p_vap(t_gas), 0.0) * V_FREE / (R_GAS * t_gas)
 	n_gas = maxf(n_gas, n_floor)
@@ -417,7 +445,7 @@ func _vent_flow(P: float, T: float) -> float:
 	choked = pr < pr_crit
 	pr = maxf(pr, pr_crit)
 	var term := pow(pr, 2.0 / GAMMA) - pow(pr, (GAMMA + 1.0) / GAMMA)
-	var mdot := CD * VENT_AREA * P * sqrt(2.0 * GAMMA / ((GAMMA - 1.0) * rs * T) * term)
+	var mdot := CD * parameters.vent_area_mm2 * 1e-6 * P * sqrt(2.0 * GAMMA / ((GAMMA - 1.0) * rs * T) * term)
 	return mdot / M_GAS
 
 
@@ -436,6 +464,39 @@ func _event(key: String) -> void:
 	events.append([t, key])
 
 
+func _refresh_temperature() -> void:
+	t_max = 0.0
+	t_avg = 0.0
+	t_surf = 0.0
+	for j in NZ:
+		for i in NR:
+			var T := temp[j * NR + i]
+			t_max = maxf(t_max, T)
+			t_avg += T * cell_vol[i] / v_total
+			if i == NR - 1:
+				t_surf += T / NZ
+
+
+## 急速放出の経験的モデル。温度依存反応に代わり、残存量だけを消費する。
+## 単セル・パックで共通。戻り値は発熱 [J/m³] と生成ガス [mol/m³]。
+static func release_remaining(state: RefCounted, k: int, dt: float, gk: PackedFloat64Array, e_isc: float) -> Vector2:
+	var f: float = state.parameters.release_fraction(dt)
+	var sei: float = state.c_sei[k] * f
+	var ne: float = state.c_ne[k] * f
+	var pe: float = (1.0 - state.alpha[k]) * f
+	var el: float = state.c_e[k] * f
+	var charge: float = state.soc[k] * f
+	state.c_sei[k] -= sei
+	state.c_ne[k] -= ne
+	state.t_sei[k] += ne
+	state.alpha[k] += pe
+	state.c_e[k] -= el
+	state.soc[k] -= charge
+	state.isc[k] = 1
+	return Vector2(H_SEI * W_C * sei + H_NE * W_C * ne + H_PE * W_P * pe + H_E * W_E * el + e_isc * charge,
+		gk[0] * sei + gk[1] * ne + gk[2] * pe + gk[3] * el)
+
+
 func has_event(key: String) -> bool:
 	return _flags.has(key)
 
@@ -443,7 +504,7 @@ func has_event(key: String) -> bool:
 func _update_phase() -> void:
 	if max_self_rate > 0.02 / 60.0:   # ARC の自己発熱判定 0.02 °C/min
 		_event("onset")
-	if max_self_rate > 1.0 and not has_event("runaway"):
+	if (rapid_active if parameters.rapid_enabled else max_self_rate > 1.0) and not has_event("runaway"):
 		_event("runaway")
 		heater_on = false
 	if t_max > peak_t:

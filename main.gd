@@ -7,6 +7,7 @@ const Sim := preload("res://sim.gd")
 const JetFX := preload("res://jet_fx.gd")
 const Graph := preload("res://graph.gd")
 const OrbitCam := preload("res://orbit_camera.gd")
+const SettingsDialog := preload("res://settings_dialog.gd")
 
 const R_U := 2.3     # セル半径 [unit]
 const H_U := 8.0     # セル長さ [unit]
@@ -40,7 +41,6 @@ var help_label: Label
 
 var paused := false
 var user_speed := 1.0
-var time_scale := 40.0
 var cutaway := true
 var _events_seen := 0
 var _heater_glow := 0.0
@@ -53,7 +53,7 @@ var frame_count := 0
 
 
 func _ready() -> void:
-	sim = Sim.new()
+	sim = Sim.new(SimulationSettings.single)
 	font = SystemFont.new()
 	font.font_names = PackedStringArray(["Yu Gothic UI", "Meiryo", "MS Gothic", "sans-serif"])
 
@@ -73,7 +73,6 @@ func _ready() -> void:
 			while sim.t < warp - 1e-6:
 				sim.advance(minf(0.5, warp - sim.t), 100000)
 				_record()
-			time_scale = 1.0
 		elif arg.begins_with("--screenshot="):
 			screenshot_path = arg.get_slice("=", 1)
 		elif arg.begins_with("--frames="):
@@ -321,7 +320,7 @@ func _build_hud() -> void:
 
 	graph = Graph.new()
 	graph.font = font
-	graph.p_burst = Sim.P_BURST / 1e6
+	graph.p_burst = Sim.P_ATM / 1e6 + sim.parameters.opening_mpa
 	graph.anchor_top = 1.0
 	graph.anchor_bottom = 1.0
 	graph.offset_left = 14.0
@@ -366,7 +365,7 @@ func _build_hud() -> void:
 	help_label.offset_bottom = -14.0
 	help_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
 	help_label.vertical_alignment = VERTICAL_ALIGNMENT_BOTTOM
-	help_label.text = "Space 一時停止　↑↓ 再生速度　C 断面表示\nR 最初から　Esc メニュー\n左ドラッグ 回転　右ドラッグ 移動　ホイール ズーム"
+	help_label.text = "Space 一時停止　↑↓ 再生速度　C 断面表示\nF2 セル設定　R 最初から　Esc メニュー\n左ドラッグ 回転　右ドラッグ 移動　ホイール ズーム"
 	layer.add_child(help_label)
 
 
@@ -407,10 +406,12 @@ func _unhandled_input(event: InputEvent) -> void:
 	if key == null or not key.pressed or key.echo:
 		return
 	match key.physical_keycode:
+		KEY_F2:
+			_open_settings()
 		KEY_SPACE:
 			paused = not paused
 		KEY_UP:
-			user_speed = minf(user_speed * 2.0, 16.0)
+			user_speed = minf(user_speed * 2.0, 128.0)
 		KEY_DOWN:
 			user_speed = maxf(user_speed * 0.5, 0.0625)
 		KEY_C:
@@ -429,8 +430,7 @@ func _unhandled_input(event: InputEvent) -> void:
 # ------------------------------------------------------------
 func _process(delta: float) -> void:
 	if not paused:
-		_update_time_scale(delta)
-		sim.advance(delta * time_scale * user_speed, 40)
+		sim.advance(delta * user_speed, 40)
 		_record()
 	_handle_events()
 	_update_visuals(delta)
@@ -443,15 +443,16 @@ func _process(delta: float) -> void:
 			get_tree().quit()
 
 
-func _update_time_scale(delta: float) -> void:
-	# 変化がゆっくりな加熱中は早送り、熱暴走中はほぼ実時間〜スロー
-	var target := clampf(15.0 / maxf(sim.max_rate, 1e-4), 0.3, 120.0)
-	if sim.n_dot_smooth > 0.02:
-		target = minf(target, 0.6)
-	if sim.phase == "cooling":
-		target = clampf(target, 5.0, 60.0)
-	var k := 1.0 - exp(-(8.0 if target < time_scale else 1.0) * delta)
-	time_scale = exp(lerpf(log(time_scale), log(target), k))
+func _open_settings() -> void:
+	var was_paused := paused
+	paused = true
+	var dialog := SettingsDialog.new()
+	add_child(dialog)
+	dialog.settings_applied.connect(func() -> void: get_tree().reload_current_scene())
+	dialog.canceled.connect(func() -> void:
+		paused = was_paused
+		dialog.queue_free())
+	dialog.show_settings(false, true)
 
 
 func _record() -> void:
@@ -517,7 +518,7 @@ func _update_visuals(delta: float) -> void:
 
 	# 弁のドーム：内圧で膨らむ
 	if not sim.vent_open:
-		var pr := clampf((sim.pressure - Sim.P_ATM) / (Sim.P_BURST - Sim.P_ATM), 0.0, 1.0)
+		var pr := clampf((sim.pressure - Sim.P_ATM) / (sim.parameters.opening_mpa * 1e6), 0.0, 1.0)
 		vent_dome.scale = Vector3(1, 0.05 + 0.3 * pr * pr, 1)
 
 	# ヒーター
@@ -557,11 +558,12 @@ func _update_hud(delta: float) -> void:
 	phase_label.add_theme_color_override("font_color", base.lerp(Color(1, 1, 0.4), _phase_flash))
 
 	var lines := PackedStringArray()
-	lines.append("経過時間　%s　　再生 ×%.2f%s" % [_fmt_time(sim.t), time_scale * user_speed, "（一時停止）" if paused else ""])
+	lines.append("経過時間　%s　　再生 ×%s%s" % [_fmt_time(sim.t), str(user_speed), "（一時停止）" if paused else ""])
 	lines.append("最高温度　%5.0f °C　　平均 %4.0f °C　　表面 %4.0f °C" % [sim.t_max - 273.15, sim.t_avg - 273.15, sim.t_surf - 273.15])
-	lines.append("内圧　　　%5.2f MPa（弁開放圧 %.1f MPa）%s" % [sim.pressure_smooth / 1e6, Sim.P_BURST / 1e6, "　弁：開" if sim.vent_open else ""])
+	lines.append("内圧　　　%5.2f MPa(abs)（開弁 %.3f MPaG）%s" % [sim.pressure_smooth / 1e6, sim.parameters.opening_mpa, "　弁：開" if sim.vent_open else ""])
 	lines.append("発熱　　　%7.1f W　　ヒーター %s" % [sim.q_react, "ON" if sim.heater_on else "OFF"])
 	lines.append("噴出　　　%6.3f mol/s（%5.1f g/s）　速度 %3.0f m/s%s" % [
 		sim.n_dot_smooth, sim.n_dot_smooth * Sim.M_GAS * 1000.0, sim.v_exit_smooth, "（チョーク）" if sim.choked and sim.n_dot_smooth > 0.01 else ""])
 	lines.append("放出質量　%5.1f g　　残存SOC %3.0f %%" % [sim.mass_vented * 1000.0, sim.soc_avg * 100.0])
+	lines.append(sim.parameters.summary() + "　[F2 設定]")
 	info_label.text = "\n".join(lines)
