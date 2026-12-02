@@ -21,7 +21,7 @@ func press(scene: Node, code: Key) -> void:
 
 
 func _run() -> void:
-	for path in ["res://main.tscn", "res://pack.tscn"]:
+	for path in ["res://main.tscn", "res://pack.tscn", "res://pack28.tscn"]:
 		change_scene_to_file(path)
 		await process_frame
 		await process_frame

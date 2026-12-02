@@ -1,12 +1,13 @@
 extends Control
-## パックを上から見た温度マップ（2列×7本）。クリックで釘刺しもできる。
+## パックを上から見た温度マップ（行×列はレイアウトに従う）。クリックで釘刺しもできる。
 
 signal cell_clicked(c: int)
 
-const NCELL := 14
-const COLS := 7
-const CELL_PX := 50.0
-const GAP := 6.0
+var cell_px := 50.0
+var gap := 6.0
+
+var layout: RefCounted
+var ncell := 0
 
 var font: Font
 var temps_c := PackedFloat32Array()
@@ -16,21 +17,25 @@ var venting := PackedByteArray()
 var hover := -1
 
 
-func _init() -> void:
-	temps_c.resize(NCELL)
-	runaway.resize(NCELL)
-	burnt.resize(NCELL)
-	venting.resize(NCELL)
-	custom_minimum_size = Vector2(COLS * (CELL_PX + GAP) + 20, 2 * (CELL_PX + GAP) + 44)
+func setup(pack_layout: RefCounted) -> void:
+	layout = pack_layout
+	ncell = layout.ncell
+	# 4行なら少し小さく描く
+	cell_px = 50.0 if layout.rows <= 2 else 40.0
+	gap = 6.0 if layout.rows <= 2 else 5.0
+	temps_c.resize(ncell)
+	runaway.resize(ncell)
+	burnt.resize(ncell)
+	venting.resize(ncell)
+	custom_minimum_size = Vector2(layout.cols * (cell_px + gap) + 20, layout.rows * (cell_px + gap) + 44)
 	mouse_filter = Control.MOUSE_FILTER_STOP
 
 
 func _rect_of(c: int) -> Rect2:
-	# 直列順（S字）: #1〜#7 手前の列（下段・左→右）、#8〜#14 奥の列（上段・右→左）
-	var row := 0 if c < COLS else 1
-	var col := c if c < COLS else 2 * COLS - 1 - c
-	var y := 30.0 + (1 - row) * (CELL_PX + GAP)
-	return Rect2(Vector2(10.0 + col * (CELL_PX + GAP), y), Vector2(CELL_PX, CELL_PX))
+	# 直列順（S字）。行0（手前）を下段に描く
+	var rc: Vector2i = layout.row_col(c)
+	var y: float = 30.0 + (layout.rows - 1 - rc.x) * (cell_px + gap)
+	return Rect2(Vector2(10.0 + rc.y * (cell_px + gap), y), Vector2(cell_px, cell_px))
 
 
 static func inferno(t: float) -> Color:
@@ -50,7 +55,7 @@ func _gui_input(event: InputEvent) -> void:
 	var mm := event as InputEventMouseMotion
 	if mm != null:
 		var h := -1
-		for c in NCELL:
+		for c in ncell:
 			if _rect_of(c).has_point(mm.position):
 				h = c
 		if h != hover:
@@ -58,7 +63,7 @@ func _gui_input(event: InputEvent) -> void:
 			queue_redraw()
 	var mb := event as InputEventMouseButton
 	if mb != null and mb.pressed and mb.button_index == MOUSE_BUTTON_LEFT:
-		for c in NCELL:
+		for c in ncell:
 			if _rect_of(c).has_point(mb.position):
 				cell_clicked.emit(c)
 				accept_event()
@@ -70,7 +75,7 @@ func _draw() -> void:
 	if font == null:
 		return
 	draw_string(font, Vector2(10, 20), "上面図（温度・状態）", HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(1, 1, 1, 0.85))
-	for c in NCELL:
+	for c in ncell:
 		var r := _rect_of(c)
 		var tc := temps_c[c]
 		draw_rect(r, inferno(tc / 1200.0 * 0.95 + 0.05))
@@ -85,7 +90,7 @@ func _draw() -> void:
 		draw_rect(r, border, false, bw)
 		var txt_col := Color.BLACK if tc > 650.0 else Color.WHITE
 		draw_string(font, r.position + Vector2(4, 15), "#%d" % (c + 1), HORIZONTAL_ALIGNMENT_LEFT, -1, 13, txt_col)
-		draw_string(font, r.position + Vector2(0, 33), "%d°" % int(tc), HORIZONTAL_ALIGNMENT_CENTER, CELL_PX, 14, txt_col)
+		draw_string(font, r.position + Vector2(0, cell_px * 0.66), "%d°" % int(tc), HORIZONTAL_ALIGNMENT_CENTER, cell_px, 14 if cell_px >= 50.0 else 12, txt_col)
 		var tag := ""
 		if burnt[c] == 1:
 			tag = "焼損"
@@ -94,4 +99,4 @@ func _draw() -> void:
 		elif venting[c] == 1:
 			tag = "弁開"
 		if tag != "":
-			draw_string(font, r.position + Vector2(0, 47), tag, HORIZONTAL_ALIGNMENT_CENTER, CELL_PX, 11, txt_col)
+			draw_string(font, r.position + Vector2(0, cell_px * 0.94), tag, HORIZONTAL_ALIGNMENT_CENTER, cell_px, 11 if cell_px >= 50.0 else 9, txt_col)

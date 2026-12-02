@@ -1,8 +1,8 @@
 extends RefCounted
-## 14直列 4680 密閉パックの類焼（熱連鎖）モデル
+## 4680 密閉パックの類焼（熱連鎖）モデル。セル配置・直列接続・筐体は pack_layout.gd（14直列 2×7 / 28直列 4×7）
 ##  - 各セル: 高さ方向 NZ 段 × 半径方向 2 ノード（中心部 core / 外周部 shell）
 ##  - 反応・内部短絡・セル内ガス・セル防爆弁は単セルモデル(sim.gd)と同じ式・定数
-##  - セル間: ホルダー経由の伝導 + 向かい合う面の放射 + バスバー
+##  - セル間: ホルダー／隙間経由の伝導 + 向かい合う面の放射 + 直列バスバー（上面）
 ##  - 冷却板(上面) / パック内ガス(1ノード) / 筐体(1ノード)
 ##  - 噴流の当たり: 弁から出たガスのエンタルピーの一部を隣接セル底部と床板へ
 ##  - パック圧力解放弁: 破裂圧で開放、オリフィス流れで外へ
@@ -10,23 +10,23 @@ extends RefCounted
 
 const C := preload("res://sim.gd")
 const Parameters := preload("res://cell_parameters.gd")
+const Layout := preload("res://pack_layout.gd")
 
 var parameters: Parameters
+var layout: Layout
+var ncell := 14
 var cell_rapid := PackedByteArray()
 var cell_rapid_started_at := PackedFloat64Array()
 
-const NCELL := 14
-const COLS := 7
 const NZ := 5
-const PITCH := 0.048
+const PITCH := Layout.PITCH
 
 # --- セル内（2ノード化）---
 const R_MID := C.RADIUS * 0.7071   # core / shell の境界（体積を半分ずつ）
 const DR_CS := 0.003               # core-shell 実効距離（2ノード化で鈍る広がりを補正）
 
 # --- 熱経路 ---
-const G_CONTACT := 3.0             # 隣接セル間 W/K（アルミ製セルホルダーで密着保持。放熱用だが隣へも熱を運ぶ）
-const G_CONTACT_RESIN := 0.8       # 樹脂ホルダー＋熱伝導ポッティング
+# 隣接セル間の熱結合 W/K はレイアウトの contact_options（14直列: アルミ 3.0 / 樹脂 0.8、28直列: 空気層 0.035 / ポッティング 0.67）
 const G_CONTACT_INS := 0.02        # セル間断熱シート（マイカ／エアロゲル）あり
 const RAD_AREA := 0.006            # 放射で向かい合う実効面積 m2
 const RAD_INS_FACTOR := 0.05       # 断熱シートで放射も遮る
@@ -47,19 +47,15 @@ const EJECTA_TAU := 1.0            # 開弁前に溜まった噴出物を出し�
 const T_ISC_PACK := 443.15
 
 # --- 筐体 ---
-const V_PACK := 2.9e-3             # パック内の空間 m3
-const WALL_C := 1400.0             # アルミ筐体の熱容量 J/K
-const WALL_AREA_IN := 0.2
-const WALL_AREA_OUT := 0.25
+# パック内の空間・筐体の熱容量と面積・圧力解放弁の面積はレイアウトで定める
 const P_PACK_BURST := 101325.0 + 15000.0   # 15 kPa(gauge) で開放
-const PACK_VENT_AREA := 2.0e-3     # φ50mm
 const PACK_VENT_CD := 0.7
 const CV_GAS := C.CP_GAS_MOL - C.R_GAS
 
 # ---------------- 設定（実行中に切り替え可）----------------
 var insulation := false
 # 調整用（既定値は定数）
-var g_contact := G_CONTACT
+var g_contact := 3.0
 var impinge_nb := IMPINGE_NB
 var impinge_side := IMPINGE_SIDE
 var t_isc := T_ISC_PACK            # parameters.isc_temp_c から設定。変更は Parameters 経由で行う
@@ -141,13 +137,16 @@ var _e_isc_vol := 0.0
 var _dt_diff := 0.2
 
 
-func _init(settings: Parameters = null) -> void:
+func _init(settings: Parameters = null, pack_layout: Layout = null) -> void:
 	parameters = (settings if settings != null else Parameters.new(true)).validated_copy()
+	layout = pack_layout if pack_layout != null else Layout.make("14s")
+	ncell = layout.ncell
+	g_contact = layout.contact_options[0][1]
 	t_isc = parameters.isc_temp_c + 273.15
-	cell_rapid.resize(NCELL)
-	cell_rapid_started_at.resize(NCELL)
+	cell_rapid.resize(ncell)
+	cell_rapid_started_at.resize(ncell)
 	cell_rapid_started_at.fill(-1.0)
-	var n := NCELL * NZ * 2
+	var n := ncell * NZ * 2
 	for arr_name in ["temp", "hist", "c_sei", "c_ne", "t_sei", "alpha", "c_e", "soc", "_flux", "_gsum", "_eimp"]:
 		var a := PackedFloat64Array()
 		a.resize(n)
@@ -155,11 +154,11 @@ func _init(settings: Parameters = null) -> void:
 	isc.resize(n)
 	for arr_name in ["cell_ngas", "cell_solvent", "cell_p", "cell_ndot", "cell_ndot_smooth", "cell_tavg", "cell_tmax", "cell_soc", "cell_self", "cell_runaway_t", "cell_tjet", "cell_soc_prev", "cell_ejecta_rate", "cell_ejecta_pending", "cell_side_share", "cell_burst", "cell_rupture_area", "cell_p_peak"]:
 		var a := PackedFloat64Array()
-		a.resize(NCELL)
+		a.resize(ncell)
 		set(arr_name, a)
-	cell_vent.resize(NCELL)
-	cell_rupture.resize(NCELL)
-	cell_rupture_z.resize(NCELL)
+	cell_vent.resize(ncell)
+	cell_rupture.resize(ncell)
+	cell_rupture_z.resize(ncell)
 	cell_rupture_z.fill(-1)
 	cell_burst.fill(parameters.burst_pa(C.T_AMB))
 
@@ -188,7 +187,7 @@ func _init(settings: Parameters = null) -> void:
 		alpha[k] = C.ALPHA0
 		c_e[k] = 1.0
 		soc[k] = 1.0
-	for c in NCELL:
+	for c in ncell:
 		cell_ngas[c] = C.P_ATM * C.V_FREE / (C.R_GAS * C.T_AMB)
 		cell_solvent[c] = C.SOLVENT0
 		cell_p[c] = C.P_ATM
@@ -199,13 +198,13 @@ func _init(settings: Parameters = null) -> void:
 		cell_runaway_t[c] = -1.0
 		cell_p_peak[c] = C.P_ATM
 		cell_pos.append(cell_xz(c))
-	n_pack = C.P_ATM * V_PACK / (C.R_GAS * C.T_AMB)
+	n_pack = C.P_ATM * layout.v_pack / (C.R_GAS * C.T_AMB)
 
 	# 隣接関係（同列の隣 = 1.0、向かいの列 = 1.0、斜め = 0.25）
-	for c in NCELL:
+	for c in ncell:
 		nb_of.append([])
-	for a in NCELL:
-		for b in range(a + 1, NCELL):
+	for a in ncell:
+		for b in range(a + 1, ncell):
 			var d := cell_pos[a].distance_to(cell_pos[b])
 			var w := 0.0
 			if d < PITCH * 1.05:
@@ -218,16 +217,13 @@ func _init(settings: Parameters = null) -> void:
 				nb_of[b].append([a, w])
 
 
-## 直列順（S字）: #1〜#7 が手前の列（左→右）、#8〜#14 が奥の列（右→左）
-static func cell_row_col(c: int) -> Vector2i:
-	if c < COLS:
-		return Vector2i(0, c)
-	return Vector2i(1, 2 * COLS - 1 - c)
+## 直列順（S字）: 行0（手前）を左→右、行1を右→左、…（pack_layout.gd）
+func cell_row_col(c: int) -> Vector2i:
+	return layout.row_col(c)
 
 
-static func cell_xz(c: int) -> Vector2:
-	var rc := cell_row_col(c)
-	return Vector2((rc.y - (COLS - 1) * 0.5) * PITCH, PITCH * 0.5 if rc.x == 0 else -PITCH * 0.5)
+func cell_xz(c: int) -> Vector2:
+	return layout.xz(c)
 
 
 func idx(c: int, z: int, r: int) -> int:
@@ -236,7 +232,7 @@ func idx(c: int, z: int, r: int) -> int:
 
 ## 釘刺し：側面から中心まで貫通（高さ中央3段の外周・中心部で内部短絡）
 func trigger(c: int) -> void:
-	if c < 0 or c >= NCELL:
+	if c < 0 or c >= ncell:
 		return
 	if isc[idx(c, NZ / 2, 0)] == 1:
 		return
@@ -261,14 +257,14 @@ func advance(duration: float, max_steps := 60) -> void:
 func dt_limit() -> float:
 	var dt := minf(_dt_diff, 1.0)
 	if parameters.rapid_enabled:
-		for c in NCELL:
+		for c in ncell:
 			if (cell_rapid[c] == 1 and t - cell_rapid_started_at[c] < parameters.release99_s * 3.0
 					or cell_rapid[c] == 0 and cell_tmax[c] >= t_isc - 1.0):
 				dt = minf(dt, parameters.release99_s / 100.0)
 				break
 	if max_rate > 0.0:
 		dt = minf(dt, 8.0 / max_rate)
-	for c in NCELL:
+	for c in ncell:
 		if cell_ndot[c] > 1e-3:
 			dt = minf(dt, 0.05)
 			break
@@ -288,7 +284,7 @@ func _h_rad(t1: float, t2: float) -> float:
 func _step(dt: float) -> void:
 	var n := temp.size()
 	if parameters.rapid_enabled:
-		for c in NCELL:
+		for c in ncell:
 			if cell_rapid[c] == 1:
 				continue
 			for z in NZ:
@@ -301,7 +297,7 @@ func _step(dt: float) -> void:
 	var gt_gas_sum := 0.0
 
 	# 1) 熱伝導（セル内・境界）
-	for c in NCELL:
+	for c in ncell:
 		for z in NZ:
 			for r in 2:
 				var k := idx(c, z, r)
@@ -352,9 +348,9 @@ func _step(dt: float) -> void:
 			_gsum[ka] += g
 			_gsum[kb] += g
 	# バスバー（上端どうし）
-	for c in NCELL - 1:
-		var ka := idx(c, NZ - 1, 1)
-		var kb := idx(c + 1, NZ - 1, 1)
+	for bar in layout.busbars:
+		var ka := idx(bar[0], NZ - 1, 1)
+		var kb := idx(bar[1], NZ - 1, 1)
 		var q := G_BUSBAR * (temp[kb] - temp[ka])
 		_flux[ka] += q
 		_flux[kb] -= q
@@ -364,8 +360,8 @@ func _step(dt: float) -> void:
 	var mrate := 0.0
 	var dt_d := INF
 	var cell_gas := PackedFloat64Array()
-	cell_gas.resize(NCELL)
-	for c in NCELL:
+	cell_gas.resize(ncell)
+	for c in ncell:
 		var e_self_max := 0.0
 		var tsum := 0.0
 		var tmax := 0.0
@@ -404,7 +400,7 @@ func _step(dt: float) -> void:
 	for k in n:
 		_eimp[k] = 0.0
 	var q_wall_imp := 0.0
-	for c in NCELL:
+	for c in ncell:
 		cell_ejecta_rate[c] = 0.0
 		_cell_vent(c, cell_gas[c], dt)
 		var nd := cell_ndot[c]
@@ -452,7 +448,7 @@ func _step(dt: float) -> void:
 				_eimp[idx(int(nb[0]), cell_rupture_z[c], 1)] += f_side * e_side * w
 		q_wall_imp += IMPINGE_WALL * e_bottom / dt
 		h_in -= (f_nb + IMPINGE_WALL) * e_bottom + f_side * e_side
-	for c in NCELL:
+	for c in ncell:
 		for z in NZ:
 			for r in 2:
 				var k := idx(c, z, r)
@@ -461,17 +457,17 @@ func _step(dt: float) -> void:
 	n_smoke += n_in
 
 	# 4) パック内ガス（後退オイラー）
-	var g_wall := H_GAS * WALL_AREA_IN
+	var g_wall := H_GAS * layout.wall_area_in
 	var n_new := n_pack + n_in
 	pack_ndot = 0.0
 	pack_v = 0.0
-	if not pack_vent and maxf(p_pack, n_new * C.R_GAS * t_pack / V_PACK) >= P_PACK_BURST:
+	if not pack_vent and maxf(p_pack, n_new * C.R_GAS * t_pack / layout.v_pack) >= P_PACK_BURST:
 		pack_vent = true
 		events.append([t, "pack_vent", -1])
 	if pack_vent:
-		var flow := _orifice(p_pack, t_pack, C.P_ATM, PACK_VENT_AREA, PACK_VENT_CD)
+		var flow := _orifice(p_pack, t_pack, C.P_ATM, layout.pack_vent_area, PACK_VENT_CD)
 		if flow > 0.0:
-			var n_amb := C.P_ATM * V_PACK / (C.R_GAS * t_pack)
+			var n_amb := C.P_ATM * layout.v_pack / (C.R_GAS * t_pack)
 			var kk := flow / maxf(n_pack - n_amb, 1e-12)
 			var n2 := minf((n_new + kk * dt * n_amb) / (1.0 + kk * dt), n_new)
 			pack_ndot = (n_new - n2) / dt
@@ -485,8 +481,8 @@ func _step(dt: float) -> void:
 	n_pack = n_new
 	t_pack = t_new
 	if pack_vent:
-		n_pack = maxf(n_pack, C.P_ATM * V_PACK / (C.R_GAS * t_pack))   # 外気の流入
-	p_pack = n_pack * C.R_GAS * t_pack / V_PACK
+		n_pack = maxf(n_pack, C.P_ATM * layout.v_pack / (C.R_GAS * t_pack))   # 外気の流入
+	p_pack = n_pack * C.R_GAS * t_pack / layout.v_pack
 	mass_out += pack_ndot * dt * C.M_GAS
 	var ks := 1.0 - exp(-dt / 0.2)
 	pack_ndot_smooth = lerpf(pack_ndot_smooth, pack_ndot, ks)
@@ -494,10 +490,10 @@ func _step(dt: float) -> void:
 
 	# 5) 筐体
 	var h_out := C.H_CONV + _h_rad(t_wall, C.T_AMB) * 0.5
-	t_wall += dt * (g_wall * (t_pack - t_wall) + q_wall_imp - h_out * WALL_AREA_OUT * (t_wall - C.T_AMB)) / WALL_C
+	t_wall += dt * (g_wall * (t_pack - t_wall) + q_wall_imp - h_out * layout.wall_area_out * (t_wall - C.T_AMB)) / layout.wall_c
 
 	t_max = 0.0
-	for c in NCELL:
+	for c in ncell:
 		t_max = maxf(t_max, cell_tmax[c])
 	_update_phase()
 
@@ -673,7 +669,7 @@ func _update_phase() -> void:
 		phase = "standby"
 	elif runaway_count == 0:
 		phase = "trigger"
-	elif runaway_count >= NCELL:
+	elif runaway_count >= ncell:
 		phase = "burnt" if (t - last_runaway_t > 90.0 and pack_ndot_smooth < 0.01) else "all"
 	elif t - last_runaway_t > 300.0 and max_rate < 0.5:
 		phase = "stopped"

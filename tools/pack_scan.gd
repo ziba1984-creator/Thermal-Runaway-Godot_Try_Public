@@ -19,10 +19,10 @@ func _init() -> void:
 				while s.t < 1500.0 and s.phase != "stopped" and s.phase != "all":
 					s.advance(1.0, 1000000)
 				var ruptured := 0
-				for c in PackSim.NCELL:
+				for c in s.ncell:
 					ruptured += s.cell_rupture[c]
 				var times := PackedFloat64Array()
-				for c in PackSim.NCELL:
+				for c in s.ncell:
 					if s.cell_runaway_t[c] >= 0.0:
 						times.append(s.cell_runaway_t[c])
 				times.sort()

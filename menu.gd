@@ -16,7 +16,7 @@ func _ready() -> void:
 	var box := VBoxContainer.new()
 	box.set_anchors_preset(Control.PRESET_CENTER)
 	box.custom_minimum_size = Vector2(640, 0)
-	box.position = Vector2(-320, -200)
+	box.position = Vector2(-320, -240)
 	box.add_theme_constant_override("separation", 18)
 	add_child(box)
 
@@ -37,6 +37,7 @@ func _ready() -> void:
 
 	box.add_child(_button(font, "単セル：外部加熱から熱暴走まで（断面温度）", "res://main.tscn"))
 	box.add_child(_button(font, "密閉パック（14直列）：1本の釘刺しから類焼", "res://pack.tscn"))
+	box.add_child(_button(font, "密閉パック（28直列・4×7）：上下ホルダ＋上面バスバー、断面図つき", "res://pack28.tscn"))
 	var settings := SettingsDialog.new()
 	add_child(settings)
 	var row := HBoxContainer.new()

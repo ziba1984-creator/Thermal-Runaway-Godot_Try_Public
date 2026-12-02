@@ -3,6 +3,7 @@ extends SceneTree
 const Single := preload("res://sim.gd")
 const Pack := preload("res://pack_sim.gd")
 const Params := preload("res://cell_parameters.gd")
+const Layout := preload("res://pack_layout.gd")
 var failures := 0
 var checks := 0
 
@@ -24,6 +25,7 @@ func _init() -> void:
 	_test_heated_single_fast()
 	_test_can_rupture()
 	_test_pack_rupture()
+	_test_layouts()
 	print("Simulation tests: %d checks, %d failures" % [checks, failures])
 	quit(1 if failures else 0)
 
@@ -124,7 +126,7 @@ func _test_heat_transfer() -> void:
 		b._step(dt)
 		var received := 0.0
 		var allocated := 0.0
-		for c in Pack.NCELL:
+		for c in b.ncell:
 			if c != 3:
 				received += cell_heat(b, c) - cell_heat(a, c)
 		for e in b._eimp:
@@ -296,3 +298,38 @@ func _test_pack_rupture() -> void:
 		received[case] = b.temp[b.idx(4, 3, 1)]
 	check(received.side > received.none + 1e-3, "side jet must heat the neighbour at the rupture height")
 	check(received.sheet < received.side and received.sheet > received.none, "insulation sheets intercept most of the side jet")
+
+
+func _test_layouts() -> void:
+	# 14直列は従来の配置・筐体のまま
+	var l14 := Layout.make("14s")
+	var p14 := Pack.new(null, l14)
+	check(p14.ncell == 14 and p14.cell_xz(0).is_equal_approx(Vector2(-0.144, 0.024)) and p14.cell_xz(7).is_equal_approx(Vector2(0.144, -0.024)), "14s keeps the original cell positions")
+	check(l14.v_pack == 2.9e-3 and l14.wall_c == 1400.0 and p14.g_contact == 3.0, "14s keeps the original enclosure and aluminium holder")
+	var l28 := Layout.make("28s")
+	var p28 := Pack.new(null, l28)
+	check(p28.ncell == 28 and l28.rows == 4 and l28.cols == 7 and l28.holder == "clamp", "28s is a 4x7 pack with clamp holders")
+	check(l28.busbars.size() == 27 and p28.g_contact == l28.contact_options[0][1], "28s is a single series string with the air-gap holder by default")
+	# S字の直列：隣どうしのセルだけをバスバーでつなぐ（上面だけで配線できる）
+	var adjacent := true
+	for bar in l28.busbars:
+		adjacent = adjacent and absf(p28.cell_xz(bar[0]).distance_to(p28.cell_xz(bar[1])) - Layout.PITCH) < 1e-6
+	check(adjacent, "every busbar joins neighbouring cells")
+	var inverse := true
+	for c in l28.ncell:
+		var rc: Vector2i = l28.row_col(c)
+		inverse = inverse and l28.cell_at(rc.x, rc.y) == c
+	check(inverse, "row_col and cell_at are inverse")
+	var sum := Vector2.ZERO
+	for c in l28.ncell:
+		sum += p28.cell_xz(c)
+	check(sum.length() < 1e-6, "28s cell positions are centred on the pack")
+	check(p28.nb_of[l28.default_nail].size() == 8 and p28.nb_of[0].size() == 3, "interior cells have 8 neighbours, corners 3")
+	# 28セルを通しで計算しても破綻しない
+	p28.trigger(l28.default_nail)
+	while p28.t < 30.0:
+		p28.advance(0.5, 100000)
+	var valid := is_finite(p28.p_pack) and is_finite(p28.t_pack)
+	for T in p28.temp:
+		valid = valid and is_finite(T) and T > 0.0
+	check(valid and p28.cell_runaway_t[l28.default_nail] >= 0.0, "28s nail test stays finite")

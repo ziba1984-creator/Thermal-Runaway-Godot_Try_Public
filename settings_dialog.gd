@@ -88,7 +88,7 @@ func _ready() -> void:
 
 func show_settings(for_pack: bool, restart := false) -> void:
 	_for_pack = for_pack
-	title = "セル設定 — " + ("パック内の全14セル" if for_pack else "単セル")
+	title = "セル設定 — " + ("パック内の全セル（14直列・28直列共通）" if for_pack else "単セル")
 	get_ok_button().text = "適用して最初から" if restart else "設定を適用"
 	var settings := get_node("/root/SimulationSettings")
 	_fill(settings.pack if for_pack else settings.single)

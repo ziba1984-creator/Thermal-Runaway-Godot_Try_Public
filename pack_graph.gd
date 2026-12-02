@@ -1,8 +1,8 @@
 extends Control
-## 14セル分の最高温度の時系列（類焼の伝わり方を見るチャート）
+## 各セルの最高温度の時系列（類焼の伝わり方を見るチャート）
 
 const T_TOP := 1200.0
-const NCELL := 14
+var ncell := 0
 
 var font: Font
 var ts := PackedFloat32Array()
@@ -11,25 +11,26 @@ var runaway_t := PackedFloat32Array()
 var highlight := -1
 
 
-func _init() -> void:
-	for c in NCELL:
+func setup(cell_count: int) -> void:
+	ncell = cell_count
+	for c in ncell:
 		temps.append(PackedFloat32Array())
-	runaway_t.resize(NCELL)
+	runaway_t.resize(ncell)
 	runaway_t.fill(-1.0)
 
 
-static func cell_color(c: int) -> Color:
-	return Color.from_hsv(float(c) / NCELL * 0.85, 0.65, 1.0)
+func cell_color(c: int) -> Color:
+	return Color.from_hsv(float(c) / ncell * 0.85, 0.65, 1.0)
 
 
 func add_sample(t: float, cell_temps_c: PackedFloat32Array) -> void:
 	var n := ts.size()
 	if n > 0 and t - ts[n - 1] < maxf(t, 20.0) / 1200.0:
-		for c in NCELL:
+		for c in ncell:
 			temps[c][n - 1] = maxf(temps[c][n - 1], cell_temps_c[c])
 	else:
 		ts.append(t)
-		for c in NCELL:
+		for c in ncell:
 			temps[c].append(cell_temps_c[c])
 	queue_redraw()
 
@@ -68,7 +69,7 @@ func _draw() -> void:
 
 	if ts.size() < 2:
 		return
-	for c in NCELL:
+	for c in ncell:
 		var pts := PackedVector2Array()
 		var arr := temps[c]
 		for k in ts.size():
