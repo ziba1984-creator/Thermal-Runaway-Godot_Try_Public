@@ -8,9 +8,11 @@ const JetFX := preload("res://jet_fx.gd")
 const Graph := preload("res://graph.gd")
 const OrbitCam := preload("res://orbit_camera.gd")
 const SettingsDialog := preload("res://settings_dialog.gd")
+const CellMesh := preload("res://cell_mesh.gd")
 
 const R_U := 2.3     # セル半径 [unit]
 const H_U := 8.0     # セル長さ [unit]
+const VENT_HOLE_R := 1.1   # 防爆弁の穴の半径 [unit]（飛ぶ弁板と同じ大きさ）
 const FLOOR_Y := -4.0
 const T_RANGE := 1200.0
 
@@ -223,9 +225,15 @@ func _build_cell() -> void:
 	cyl.height = H_U
 	cyl.radial_segments = 96
 	cyl.rings = 24
+	cyl.cap_top = false   # 防爆弁側の端面は穴あきで別に作る
 	can.mesh = cyl
 	can.material_override = can_mat
 	cell.add_child(can)
+	# 防爆弁側の端面と弁の穴（開弁前は弁のドームで塞がっている）
+	var vent_end := MeshInstance3D.new()
+	vent_end.mesh = CellMesh.vent_end(R_U, VENT_HOLE_R, 0.6, H_U * 0.5, 1.0, 96)
+	vent_end.material_override = can_mat
+	cell.add_child(vent_end)
 
 	# 断面（r-z 平面）
 	cut_mat = ShaderMaterial.new()
@@ -506,14 +514,14 @@ func _spawn_vent_disc() -> void:
 	disc.mass = 0.002
 	var cs := CollisionShape3D.new()
 	var shape := CylinderShape3D.new()
-	shape.radius = 1.1
+	shape.radius = VENT_HOLE_R
 	shape.height = 0.12
 	cs.shape = shape
 	disc.add_child(cs)
 	var mi := MeshInstance3D.new()
 	var cm := CylinderMesh.new()
-	cm.top_radius = 1.1
-	cm.bottom_radius = 1.1
+	cm.top_radius = VENT_HOLE_R
+	cm.bottom_radius = VENT_HOLE_R
 	cm.height = 0.12
 	mi.mesh = cm
 	mi.material_override = _mat(Color(0.7, 0.7, 0.72), 0.9, 0.3)

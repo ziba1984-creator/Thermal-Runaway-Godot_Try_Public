@@ -116,6 +116,7 @@
 | `pack_sim.gd` / `pack_main.gd` | パックの物理モデル / シーン（`pack.tscn` は14直列、`pack28.tscn` は28直列） |
 | `pack_layout.gd` | パックのセル配置・直列接続・ホルダー・筐体寸法 |
 | `pack_section.gd` | 28直列の断面パネル（行・列・高さ方向） |
+| `cell_mesh.gd` | セルの防爆弁側の端面（穴あき）のメッシュ |
 | `jet_fx.gd`, `pack_fx.gd` | 噴流・火花・煙のパーティクル |
 | `graph.gd`, `pack_graph.gd`, `pack_map.gd` | グラフ・上面図 |
 | `orbit_camera.gd` | 視点操作 |

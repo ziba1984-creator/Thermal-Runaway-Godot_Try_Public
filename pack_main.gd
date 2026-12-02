@@ -13,6 +13,7 @@ const OrbitCam := preload("res://orbit_camera.gd")
 const SettingsDialog := preload("res://settings_dialog.gd")
 const PackLayout := preload("res://pack_layout.gd")
 const PackSection := preload("res://pack_section.gd")
+const CellMesh := preload("res://cell_mesh.gd")
 
 @export var layout_kind := "14s"
 const R_U := 2.3
@@ -21,6 +22,7 @@ const PITCH_U := 4.8
 const CELL_BOTTOM := 1.5          # ベント流路の高さ
 const IN_Y := 11.4                # 筐体内寸（高さ）。幅・奥行きの半分はレイアウトから
 const WALL := 0.4
+const VENT_HOLE_R := 1.1          # 防爆弁の穴の半径（底面）
 const T_RANGE := 1200.0
 
 const EVENT_TEXT := {
@@ -44,6 +46,7 @@ var temp_img: Image
 var temp_tex: ImageTexture
 var cell_mat: ShaderMaterial
 var cells: Array[MeshInstance3D] = []
+var vent_covers: Array[MeshInstance3D] = []   # 底面の防爆弁（開弁で消え、穴が見える）
 var labels: Array[Label3D] = []
 var fx: PackFX
 var jet: JetFX
@@ -59,6 +62,7 @@ var sheets: Node3D
 var cold_plate_mat: StandardMaterial3D
 var tim_mat: StandardMaterial3D
 var vent_disc: MeshInstance3D
+var vent_hole: MeshInstance3D   # 圧力解放弁の穴（弁が飛ぶと見える）
 
 var font: SystemFont
 var phase_label: Label
@@ -109,9 +113,7 @@ func _ready() -> void:
 	cam = OrbitCam.new()
 	cam.target = Vector3(9, 3, 0) if layout.rows <= 2 else Vector3(6, 3, 0)
 	cam.distance = 68.0 if layout.rows <= 2 else 74.0
-	if layout.rows > 2:
-		cam.pitch = -0.42
-	cam.pitch = -0.24
+	cam.pitch = -0.42 if layout.rows > 2 else -0.24
 	cam.yaw = 0.2
 	add_child(cam)
 	_build_hud()
@@ -323,6 +325,29 @@ func _build_pack() -> void:
 	vent_disc.position = Vector3(in_x + WALL + 0.15, 2.2, 0)
 	vent_disc.material_override = _mat(Color(0.9, 0.75, 0.2), 0.6, 0.4)
 	add_child(vent_disc)
+	# 弁座（壁に取り付けたフランジ。弁が飛んでも残る）
+	var seat := MeshInstance3D.new()
+	var tm := TorusMesh.new()
+	tm.inner_radius = 2.5
+	tm.outer_radius = 2.9
+	seat.mesh = tm
+	seat.rotation_degrees = Vector3(0, 0, 90)
+	seat.position = Vector3(in_x + WALL + 0.05, 2.2, 0)
+	seat.material_override = _mat(Color(0.6, 0.6, 0.62), 0.8, 0.35)
+	add_child(seat)
+	# 壁を貫く穴（暗い円筒で表現）
+	vent_hole = MeshInstance3D.new()
+	var hm := CylinderMesh.new()
+	hm.top_radius = 2.5
+	hm.bottom_radius = 2.5
+	hm.height = WALL + 0.06
+	hm.radial_segments = 48
+	vent_hole.mesh = hm
+	vent_hole.rotation_degrees = Vector3(0, 0, 90)
+	vent_hole.position = Vector3(in_x + WALL * 0.5, 2.2, 0)
+	vent_hole.material_override = _mat(Color(0.03, 0.03, 0.03), 0.0, 1.0)
+	vent_hole.visible = false
+	add_child(vent_hole)
 	_label3d("圧力解放弁", Vector3(in_x + 3.0, IN_Y + 3.0, 0), 40, Color(1, 0.9, 0.6))
 
 	# パック内の煙（ボリュメトリックフォグ）
@@ -402,6 +427,16 @@ func _build_cells() -> void:
 	cyl.height = H_U
 	cyl.radial_segments = 48
 	cyl.rings = 10
+	cyl.cap_bottom = false   # 防爆弁側（底面）は穴あきで別に作る
+	var vent_end_mesh := CellMesh.vent_end(R_U, VENT_HOLE_R, 0.5, -H_U * 0.5, -1.0)
+	var hole_mat := _mat(Color(0.04, 0.035, 0.03), 0.0, 1.0)
+	hole_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	var cover_mesh := CylinderMesh.new()
+	cover_mesh.top_radius = VENT_HOLE_R + 0.15
+	cover_mesh.bottom_radius = VENT_HOLE_R + 0.15
+	cover_mesh.height = 0.06
+	cover_mesh.radial_segments = 32
+	var cover_mat := _mat(Color(0.7, 0.7, 0.72), 0.9, 0.3)
 	var term_mesh := CylinderMesh.new()
 	term_mesh.top_radius = 0.9
 	term_mesh.bottom_radius = 0.9
@@ -416,6 +451,19 @@ func _build_cells() -> void:
 		mi.set_instance_shader_parameter("cell_u", (c + 0.5) / ncell)
 		add_child(mi)
 		cells.append(mi)
+		var ve := MeshInstance3D.new()
+		ve.mesh = vent_end_mesh
+		ve.position = p
+		ve.set_surface_override_material(0, cell_mat)
+		ve.set_surface_override_material(1, hole_mat)
+		ve.set_instance_shader_parameter("cell_u", (c + 0.5) / ncell)
+		add_child(ve)
+		var cover := MeshInstance3D.new()
+		cover.mesh = cover_mesh
+		cover.material_override = cover_mat
+		cover.position = p - Vector3(0, H_U * 0.5 + 0.03, 0)
+		add_child(cover)
+		vent_covers.append(cover)
 		var term := MeshInstance3D.new()
 		term.mesh = term_mesh
 		term.material_override = term_mat
@@ -721,6 +769,7 @@ func _spawn_rupture(c: int) -> void:
 
 func _launch_vent_disc() -> void:
 	vent_disc.visible = false
+	vent_hole.visible = true
 	var disc := RigidBody3D.new()
 	disc.mass = 0.02
 	var cs := CollisionShape3D.new()
@@ -779,6 +828,7 @@ func _update_visuals(delta: float) -> void:
 		pmap.runaway[c] = 1 if sim.cell_runaway_t[c] >= 0.0 else 0
 		pmap.burnt[c] = 1 if sim.cell_soc[c] < 0.05 else 0
 		pmap.venting[c] = sim.cell_vent[c]
+		vent_covers[c].visible = sim.cell_vent[c] == 0
 	pmap.queue_redraw()
 	if show_sections:
 		section.queue_redraw()
